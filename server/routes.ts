@@ -22,7 +22,13 @@ import {
   updateUser,
   upsertTranscript,
 } from './db.ts';
-import { transcribeAudioBuffer } from './transcribe.ts';
+import {
+  NoSpeechDetectedError,
+  TranscriptionConfigError,
+  convertTextToStructuredNote,
+  normalizeAudioMimeType,
+  transcribeAudioBuffer,
+} from './transcribe.ts';
 
 export const apiRouter = Router();
 
@@ -33,6 +39,108 @@ function isValidEmail(email: string): boolean {
 // Health check for Render Web Service
 apiRouter.get('/health', (_req, res) => {
   res.json({ ok: true, service: 'redstar-api', storage: getStorageMode() });
+});
+
+// Lightweight IP rate limiter for unauthenticated transcription/conversion endpoints
+const publicRateBuckets = new Map<string, { count: number; resetAt: number }>();
+function checkPublicRateLimit(ip: string, maxRequests = 25, windowMs = 60_000): boolean {
+  const now = Date.now();
+  const bucket = publicRateBuckets.get(ip);
+  if (!bucket || now > bucket.resetAt) {
+    publicRateBuckets.set(ip, { count: 1, resetAt: now + windowMs });
+    return true;
+  }
+  if (bucket.count >= maxRequests) return false;
+  bucket.count += 1;
+  return true;
+}
+
+// -------- PUBLIC PROTOTYPE TRANSCRIBE & CONVERT --------
+
+apiRouter.post('/public/transcribe', async (req, res) => {
+  const clientIp = req.ip || req.socket.remoteAddress || 'unknown';
+  if (!checkPublicRateLimit(clientIp, 25, 60_000)) {
+    res.status(429).json({ error: 'Too many requests. Please wait a minute and try again.' });
+    return;
+  }
+
+  try {
+    const rawAudio = typeof req.body?.audioBase64 === 'string' ? req.body.audioBase64.trim() : '';
+    const rawMime = typeof req.body?.mimeType === 'string' ? req.body.mimeType : 'audio/webm';
+    const title = typeof req.body?.title === 'string' ? req.body.title.trim().slice(0, 140) : 'Voice Note';
+
+    if (!rawAudio) {
+      res.status(400).json({ error: 'No audio recording was received. Record or upload audio first.' });
+      return;
+    }
+
+    const base64Clean = rawAudio.replace(/^data:[^;]+;base64,/i, '').trim();
+    const normalizedMime = normalizeAudioMimeType(rawMime);
+    if (!normalizedMime) {
+      res.status(400).json({ error: 'Unsupported audio format. Please record again or upload MP3, WAV, M4A, OGG, or WebM audio.' });
+      return;
+    }
+
+    const buffer = Buffer.from(base64Clean, 'base64');
+    if (buffer.length < 250) {
+      res.status(400).json({ error: 'Your recording is too short or empty. Hold record and speak clearly before stopping.' });
+      return;
+    }
+    if (buffer.length > 24 * 1024 * 1024) {
+      res.status(413).json({ error: 'Audio file is too large (maximum 24 MB per transcription).' });
+      return;
+    }
+
+    const result = await transcribeAudioBuffer(buffer, normalizedMime, title, { includeSummary: false });
+    res.json({
+      transcript: result.content,
+      wordCount: result.wordCount,
+      mimeType: normalizedMime,
+    });
+  } catch (err) {
+    if (err instanceof TranscriptionConfigError || err instanceof NoSpeechDetectedError) {
+      res.status(err.status).json({ error: err.message });
+      return;
+    }
+    console.error('Public transcribe error:', err);
+    res.status(500).json({
+      error: 'Could not transcribe this recording right now. Please check your connection and try again.',
+    });
+  }
+});
+
+apiRouter.post('/public/convert-notes', async (req, res) => {
+  const clientIp = req.ip || req.socket.remoteAddress || 'unknown';
+  if (!checkPublicRateLimit(clientIp, 30, 60_000)) {
+    res.status(429).json({ error: 'Too many requests. Please wait a minute and try again.' });
+    return;
+  }
+
+  try {
+    const courseCode = typeof req.body?.courseCode === 'string' ? req.body.courseCode.trim().slice(0, 24) : 'GST 101';
+    const title = typeof req.body?.title === 'string' ? req.body.title.trim().slice(0, 140) : '';
+    const text = typeof req.body?.text === 'string' ? req.body.text.trim() : '';
+
+    if (!text || text.length < 3) {
+      res.status(400).json({ error: 'Please record and transcribe your voice note or type some text before converting.' });
+      return;
+    }
+    if (text.length > 60_000) {
+      res.status(413).json({ error: 'Text is too long to convert in one note (max 60,000 characters).' });
+      return;
+    }
+
+    const result = await convertTextToStructuredNote({
+      courseCode: courseCode || 'GST 101',
+      title,
+      rawText: text,
+    });
+
+    res.json(result);
+  } catch (err) {
+    console.error('Public convert-notes error:', err);
+    res.status(500).json({ error: 'Unable to organize these notes right now. Please try again.' });
+  }
 });
 
 // -------- AUTH --------

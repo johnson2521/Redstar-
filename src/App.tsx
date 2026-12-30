@@ -1,5 +1,6 @@
 import { useEffect, useState } from 'react';
 import { BrandHeader, SiteFooter } from './components/Brand';
+import { OfflineIndicator } from './components/OfflineIndicator';
 import { DEFAULT_STUDENT_PROFILE, INITIAL_NOTES } from './lib/mockNotes';
 import type {
   AppRoute,
@@ -158,6 +159,7 @@ export default function App() {
 
   return (
     <div className="min-h-screen flex flex-col bg-white">
+      <OfflineIndicator />
       <BrandHeader
         activeRoute={route}
         isSignedIn={Boolean(profile)}

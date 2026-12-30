@@ -1,6 +1,7 @@
 import { useState } from 'react';
 import { Menu, X } from 'lucide-react';
 import type { AppRoute } from '../lib/redstarTypes';
+import { PWAInstallButton } from './PWAInstallButton';
 
 interface RedstarMarkProps {
   variant?: 'dark' | 'light';
@@ -138,7 +139,8 @@ export function BrandHeader({
           )}
         </nav>
 
-        <div className="hidden md:flex items-center gap-3 shrink-0">
+        <div className="hidden md:flex items-center gap-2.5 shrink-0">
+          <PWAInstallButton variant="header" />
           {isSignedIn ? (
             <button
               type="button"
@@ -191,20 +193,23 @@ export function BrandHeader({
           >
             {isSignedIn ? 'Dashboard' : 'Login'}
           </button>
-          <button
-            type="button"
-            onClick={() => {
-              setOpen(false);
-              if (isSignedIn) {
-                go('record');
-              } else {
-                onStartFree();
-              }
-            }}
-            className="w-full py-3 mt-2 rounded-full bg-[#E10D19] text-white font-bold text-sm"
-          >
-            {isSignedIn ? '+ Record Lecture' : 'Start Free'}
-          </button>
+          <div className="pt-2 space-y-2">
+            <button
+              type="button"
+              onClick={() => {
+                setOpen(false);
+                if (isSignedIn) {
+                  go('record');
+                } else {
+                  onStartFree();
+                }
+              }}
+              className="w-full py-3 rounded-full bg-[#E10D19] text-white font-bold text-sm"
+            >
+              {isSignedIn ? '+ Record Lecture' : 'Start Free'}
+            </button>
+            <PWAInstallButton variant="mobile-menu" />
+          </div>
         </div>
       )}
     </header>

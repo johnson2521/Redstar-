@@ -229,42 +229,58 @@ export function NoteDetailPage({ note, plan, onBack, onSave }: NoteDetailPagePro
           </div>
 
           {/* Key Definitions */}
-          <section className="space-y-3 pt-2 border-t border-neutral-200">
-            <h2 className="font-display font-extrabold text-[19px] text-[#0E0E10]">
-              Key Definitions
-            </h2>
-            <dl className="grid grid-cols-1 sm:grid-cols-2 gap-4">
-              {note.definitions.map((def, i) => (
-                <div key={i} className="p-4 rounded-xl bg-[#FAFAFB] border border-neutral-200">
-                  <dt className="font-display font-bold text-[15px] text-[#E10D19]">{def.term}</dt>
-                  <dd className="text-[14px] leading-relaxed text-[#27272A] mt-1">{def.meaning}</dd>
-                </div>
-              ))}
-            </dl>
-          </section>
+          {note.definitions.length > 0 && (
+            <section className="space-y-3 pt-2 border-t border-neutral-200">
+              <h2 className="font-display font-extrabold text-[19px] text-[#0E0E10]">
+                Key Definitions
+              </h2>
+              <dl className="grid grid-cols-1 sm:grid-cols-2 gap-4">
+                {note.definitions.map((def, i) => (
+                  <div key={i} className="p-4 rounded-xl bg-[#FAFAFB] border border-neutral-200">
+                    <dt className="font-display font-bold text-[15px] text-[#E10D19]">{def.term}</dt>
+                    <dd className="text-[14px] leading-relaxed text-[#27272A] mt-1">{def.meaning}</dd>
+                  </div>
+                ))}
+              </dl>
+            </section>
+          )}
 
           {/* Possible Exam Questions */}
-          <section className="space-y-3 pt-2 border-t border-neutral-200">
-            <h2 className="font-display font-extrabold text-[19px] text-[#0E0E10]">
-              Possible Exam Questions
-            </h2>
-            {editing ? (
-              <textarea
-                rows={4}
-                value={draftQuestions}
-                onChange={(e) => setDraftQuestions(e.target.value)}
-                className="w-full p-3 rounded-xl bg-[#FAFAFB] border border-neutral-200 text-sm focus:outline-none"
-              />
-            ) : (
-              <ol className="space-y-2.5 pl-5 list-decimal text-[15px] leading-[1.65] text-[#18181B]">
-                {note.examQuestions.map((q, i) => (
-                  <li key={i} className="font-medium">
-                    {q}
-                  </li>
-                ))}
-              </ol>
-            )}
-          </section>
+          {(editing || note.examQuestions.length > 0) && (
+            <section className="space-y-3 pt-2 border-t border-neutral-200">
+              <h2 className="font-display font-extrabold text-[19px] text-[#0E0E10]">
+                Possible Exam Questions
+              </h2>
+              {editing ? (
+                <textarea
+                  rows={4}
+                  value={draftQuestions}
+                  onChange={(e) => setDraftQuestions(e.target.value)}
+                  className="w-full p-3 rounded-xl bg-[#FAFAFB] border border-neutral-200 text-sm focus:outline-none"
+                />
+              ) : (
+                <ol className="space-y-2.5 pl-5 list-decimal text-[15px] leading-[1.65] text-[#18181B]">
+                  {note.examQuestions.map((q, i) => (
+                    <li key={i} className="font-medium">
+                      {q}
+                    </li>
+                  ))}
+                </ol>
+              )}
+            </section>
+          )}
+
+          {/* Original Recorded Transcript / Typed Input */}
+          {note.rawTranscript && (
+            <section className="no-print space-y-2 pt-3 border-t border-neutral-200">
+              <h2 className="font-display font-bold text-[14px] text-[#52525B]">
+                Original Transcript / Input
+              </h2>
+              <p className="text-[13px] leading-[1.7] text-[#52525B] bg-[#FAFAFB] border border-neutral-200 rounded-xl p-4 whitespace-pre-wrap">
+                {note.rawTranscript}
+              </p>
+            </section>
+          )}
 
           <footer className="pt-5 border-t border-neutral-200 flex items-center justify-between text-xs text-[#71717A]">
             <span>© 2026 redstar★ by Johnson and co</span>

@@ -209,8 +209,11 @@ export function buildCleanNoteFromTranscript(input: {
   durationSeconds: number;
 }): LectureNote {
   const cleanCourse = input.courseCode.trim().toUpperCase() || 'GST 101';
-  const cleanTitle = input.title.trim() || `${cleanCourse} Lecture Notes`;
-  const transcript = input.rawTranscript.trim() || DEMO_DICTATION_LINES.join(' ');
+  const transcript = input.rawTranscript.trim();
+  const cleanTitle =
+    input.title.trim() ||
+    transcript.split(/\s+/).slice(0, 6).join(' ').replace(/[.,;:!?]+$/, '') ||
+    `${cleanCourse} Lecture Notes`;
   const dateStr = new Date().toLocaleDateString('en-US', {
     month: 'short',
     day: 'numeric',
@@ -218,13 +221,43 @@ export function buildCleanNoteFromTranscript(input: {
   });
   const durationMinutes = Math.max(1, Math.round(Math.max(60, input.durationSeconds) / 60));
 
-  const sentences = transcript
-    .split(/(?<=[.!?])\s+/)
-    .map((s) => s.trim())
-    .filter((s) => s.length > 10);
+  const lineItems = transcript
+    .split(/\r?\n+/)
+    .map((s) => s.replace(/^[-*•\d.)\s]+/, '').trim())
+    .filter(Boolean);
 
-  const firstHalf = sentences.slice(0, Math.max(2, Math.ceil(sentences.length / 2)));
-  const secondHalf = sentences.slice(Math.max(2, Math.ceil(sentences.length / 2)));
+  const items =
+    lineItems.length >= 2
+      ? lineItems
+      : transcript
+          .split(/(?<=[.!?])\s+/)
+          .map((s) => s.trim())
+          .filter(Boolean);
+
+  const bullets = items.length > 0 ? items : [transcript];
+  const splitIdx = bullets.length > 3 ? Math.ceil(bullets.length / 2) : bullets.length;
+  const firstHalf = bullets.slice(0, splitIdx);
+  const secondHalf = bullets.slice(splitIdx);
+
+  const sections: LectureNote['sections'] = [
+    { heading: 'Captured Lecture Points', bullets: firstHalf },
+  ];
+  if (secondHalf.length > 0) {
+    sections.push({ heading: 'Additional Details', bullets: secondHalf });
+  }
+
+  const definitions: LectureNote['definitions'] = [];
+  for (const line of bullets) {
+    const match = line.match(/^([A-Za-z0-9\s/-]{2,36})\s*[:\-–]\s*(.{8,})$/);
+    if (match && match[1] && match[2] && definitions.length < 4) {
+      definitions.push({ term: match[1].trim(), meaning: match[2].trim() });
+    }
+  }
+
+  const summary =
+    bullets.length <= 2
+      ? bullets.join(' ')
+      : `${bullets[0]} ${bullets[bullets.length - 1]}`.slice(0, 360);
 
   return {
     id: `note-${Date.now()}`,
@@ -232,44 +265,13 @@ export function buildCleanNoteFromTranscript(input: {
     title: cleanTitle,
     date: dateStr,
     durationMinutes,
-    sections: [
-      {
-        heading: 'Core Concepts Discussed',
-        bullets:
-          firstHalf.length > 0
-            ? firstHalf
-            : [
-                'Key principles introduced at the opening of the lecture.',
-                'Foundational terms emphasized for upcoming assessments.',
-              ],
-      },
-      {
-        heading: 'Key Takeaways & Exam Emphasis',
-        bullets:
-          secondHalf.length > 0
-            ? secondHalf
-            : [
-                'Practical application and worked examples reviewed in class.',
-                'Recommended revision tasks to complete before the next lecture.',
-              ],
-      },
-    ],
-    definitions: [
-      {
-        term: cleanTitle.split(/\s+/).slice(0, 2).join(' '),
-        meaning: `Primary subject focus introduced in ${cleanCourse}, highlighted during today's lecture dictation.`,
-      },
-      {
-        term: 'Active Revision',
-        meaning: 'Reviewing cleaned lecture notes and practicing likely exam questions within 24 hours of class.',
-      },
-    ],
-    summary: `This ${cleanCourse} lecture on "${cleanTitle}" organizes the spoken dictation into structured headings, crisp bullet points, and highlighted definitions ready for printing or quick exam revision.`,
+    sections,
+    definitions,
+    summary,
     examQuestions: [
-      `Define the core concepts introduced in "${cleanTitle}" and give two clear examples.`,
-      `Explain the main points discussed during today's ${cleanCourse} lecture in your own words.`,
-      `List three practical applications or implications emphasized by the lecturer.`,
-    ],
+      `Summarize the key points from "${cleanTitle}" in your own words.`,
+      ...bullets.slice(0, 2).map((b) => `Explain this point in detail: "${b.slice(0, 120)}"`),
+    ].slice(0, 3),
     rawTranscript: transcript,
   };
 }
