@@ -10,7 +10,7 @@ export const DATA_DIR = path.join(ROOT_DIR, 'data');
 export const UPLOAD_DIR = path.join(DATA_DIR, 'uploads');
 export const STORE_FILE = path.join(DATA_DIR, 'redstar-store.json');
 
-export type PlanId = 'free' | 'student' | 'pro';
+export type PlanId = 'free' | 'student' | 'payg' | 'pro';
 
 export interface PlanConfig {
   id: PlanId;
@@ -27,9 +27,26 @@ export const PLANS: Record<PlanId, PlanConfig> = {
     id: 'free',
     name: 'Free Plan',
     priceMonthlyCents: 0,
-    priceDisplay: '$0',
-    maxHours: 5,
-    features: ['Record up to 5 hours', 'Basic transcription', 'Access on web'],
+    priceDisplay: '₦0',
+    maxHours: 2,
+    features: ['3 lectures/month', '30 mins each', 'PDF with watermark'],
+  },
+  student: {
+    id: 'student',
+    name: 'Student Plan',
+    priceMonthlyCents: 200000,
+    priceDisplay: '₦2,000',
+    maxHours: 20,
+    popular: true,
+    features: ['30 lectures/month', 'Clean PDF', 'Exam questions', 'No watermark'],
+  },
+  payg: {
+    id: 'payg',
+    name: 'Pay-as-you-go',
+    priceMonthlyCents: 20000,
+    priceDisplay: '₦200',
+    maxHours: 10,
+    features: ['Pay only when you need it', 'Clean PDF', 'No monthly lock-in'],
   },
   pro: {
     id: 'pro',
@@ -37,16 +54,7 @@ export const PLANS: Record<PlanId, PlanConfig> = {
     priceMonthlyCents: 999,
     priceDisplay: '$9.99',
     maxHours: null,
-    popular: true,
     features: ['Unlimited recording', 'Advanced transcription', 'Priority support'],
-  },
-  student: {
-    id: 'student',
-    name: 'Student Plan',
-    priceMonthlyCents: 499,
-    priceDisplay: '$4.99',
-    maxHours: 20,
-    features: ['Record up to 20 hours', 'Premium features', 'Student support'],
   },
 };
 

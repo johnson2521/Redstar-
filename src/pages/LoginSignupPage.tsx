@@ -1,5 +1,5 @@
 import { useState } from 'react';
-import { GraduationCap, Layers, Lock, Mail, School, User } from 'lucide-react';
+import { GraduationCap, Layers, Loader2, Lock, Mail, School, User } from 'lucide-react';
 import { RedstarMark } from '../components/Brand';
 import { AuthWaveBackground } from '../components/WaveBackgrounds';
 import { DEFAULT_STUDENT_PROFILE } from '../lib/mockNotes';
@@ -8,8 +8,20 @@ import type { StudentProfile, SubscriptionTier } from '../lib/redstarTypes';
 interface LoginSignupPageProps {
   initialMode?: 'signup' | 'login';
   selectedPlan: SubscriptionTier;
-  onAuthenticated: (profile: StudentProfile) => void;
+  onAuthenticated: (profile: StudentProfile, authToken?: string) => void;
   onBackHome: () => void;
+}
+
+function tierToPlanId(tier: SubscriptionTier): 'free' | 'student' | 'payg' {
+  if (tier === 'Student') return 'student';
+  if (tier === 'Pay-as-you-go') return 'payg';
+  return 'free';
+}
+
+function planIdToTier(plan?: string): SubscriptionTier {
+  if (plan === 'student' || plan === 'pro') return 'Student';
+  if (plan === 'payg') return 'Pay-as-you-go';
+  return 'Free';
 }
 
 export function LoginSignupPage({
@@ -25,49 +37,128 @@ export function LoginSignupPage({
   const [school, setSchool] = useState('');
   const [department, setDepartment] = useState('');
   const [level, setLevel] = useState('200 Level');
+  const [submitting, setSubmitting] = useState(false);
+  const [demoLoading, setDemoLoading] = useState(false);
   const [error, setError] = useState<string | null>(null);
 
-  const handleSubmit = (e: React.FormEvent) => {
+  const handleSubmit = async (e: React.FormEvent) => {
     e.preventDefault();
     setError(null);
 
-    if (!email.trim() || !email.includes('@')) {
+    const cleanEmail = email.trim().toLowerCase();
+    if (!cleanEmail || !cleanEmail.includes('@')) {
       setError('Please enter a valid email address.');
       return;
     }
-    if (password.length < 4) {
-      setError('Please enter your password (at least 4 characters).');
-      return;
-    }
-
     if (mode === 'signup') {
-      if (!fullName.trim()) {
+      if (fullName.trim().length < 2) {
         setError('Please enter your full name.');
         return;
       }
-      onAuthenticated({
-        fullName: fullName.trim(),
-        email: email.trim().toLowerCase(),
-        school: school.trim() || 'University of Lagos',
-        department: department.trim() || 'Computer Science',
-        level: level.trim() || '200 Level',
-        plan: selectedPlan,
+      if (password.length < 8) {
+        setError('Password must be at least 8 characters.');
+        return;
+      }
+    } else if (!password) {
+      setError('Please enter your password.');
+      return;
+    }
+
+    setSubmitting(true);
+    try {
+      const endpoint = mode === 'signup' ? '/api/auth/register' : '/api/auth/login';
+      const payload =
+        mode === 'signup'
+          ? {
+              name: fullName.trim(),
+              email: cleanEmail,
+              password,
+              school: school.trim() || 'University of Lagos',
+              department: department.trim() || 'Computer Science',
+              level: level.trim() || '200 Level',
+              plan: tierToPlanId(selectedPlan),
+            }
+          : {
+              email: cleanEmail,
+              password,
+            };
+
+      const resp = await fetch(endpoint, {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify(payload),
       });
-    } else {
-      // Prototype sign-in: reuse stored name when email matches default demo, otherwise derive cleanly
-      const nameFromEmail =
-        email.toLowerCase().includes('daniel')
-          ? DEFAULT_STUDENT_PROFILE.fullName
-          : email
-              .split('@')[0]
-              ?.replace(/[._-]+/g, ' ')
-              .replace(/\b\w/g, (c) => c.toUpperCase()) || 'Daniel Johnson';
-      onAuthenticated({
-        ...DEFAULT_STUDENT_PROFILE,
-        fullName: nameFromEmail,
-        email: email.trim().toLowerCase(),
-        plan: selectedPlan,
-      });
+
+      const data = (await resp.json().catch(() => ({}))) as {
+        token?: string;
+        user?: {
+          name?: string;
+          email?: string;
+          school?: string;
+          department?: string;
+          level?: string;
+          plan?: string;
+        };
+        error?: string;
+      };
+
+      if (!resp.ok || !data.user) {
+        throw new Error(data.error || 'Could not sign in right now. Please try again.');
+      }
+
+      onAuthenticated(
+        {
+          fullName: data.user.name || fullName.trim() || 'Student',
+          email: data.user.email || cleanEmail,
+          school: data.user.school || school.trim() || DEFAULT_STUDENT_PROFILE.school,
+          department: data.user.department || department.trim() || DEFAULT_STUDENT_PROFILE.department,
+          level: data.user.level || level.trim() || DEFAULT_STUDENT_PROFILE.level,
+          plan: planIdToTier(data.user.plan),
+        },
+        data.token,
+      );
+    } catch (err) {
+      setError(err instanceof Error ? err.message : 'Unable to connect to the server.');
+    } finally {
+      setSubmitting(false);
+    }
+  };
+
+  const handleDemoLogin = async () => {
+    setError(null);
+    setDemoLoading(true);
+    try {
+      const resp = await fetch('/api/auth/demo', { method: 'POST' });
+      const data = (await resp.json().catch(() => ({}))) as {
+        token?: string;
+        user?: {
+          name?: string;
+          email?: string;
+          school?: string;
+          department?: string;
+          level?: string;
+          plan?: string;
+        };
+        error?: string;
+      };
+      if (!resp.ok || !data.user) {
+        throw new Error(data.error || 'Could not open demo account.');
+      }
+      onAuthenticated(
+        {
+          fullName: data.user.name || DEFAULT_STUDENT_PROFILE.fullName,
+          email: data.user.email || DEFAULT_STUDENT_PROFILE.email,
+          school: data.user.school || DEFAULT_STUDENT_PROFILE.school,
+          department: data.user.department || DEFAULT_STUDENT_PROFILE.department,
+          level: data.user.level || DEFAULT_STUDENT_PROFILE.level,
+          plan: selectedPlan,
+        },
+        data.token,
+      );
+    } catch (err) {
+      setError(err instanceof Error ? err.message : 'Unable to connect to the server.');
+    } finally {
+      setDemoLoading(false);
     }
   };
 
@@ -124,7 +215,10 @@ export function LoginSignupPage({
         </div>
 
         {error && (
-          <div className="mb-4 px-4 py-3 rounded-xl bg-[#FEF2F2] border border-[#FECACA] text-sm text-[#B91C1C]">
+          <div
+            role="alert"
+            className="mb-4 px-4 py-3 rounded-xl bg-[#FEF2F2] border border-[#FECACA] text-sm text-[#B91C1C]"
+          >
             {error}
           </div>
         )}
@@ -152,6 +246,7 @@ export function LoginSignupPage({
               value={email}
               onChange={(e) => setEmail(e.target.value)}
               placeholder="Email"
+              autoComplete="email"
               className="w-full pl-10 pr-4 py-3 rounded-xl bg-[#FAFAFB] border border-neutral-200 text-sm text-[#111113] focus:outline-none focus:ring-2 focus:ring-[#E10D19]/25 focus:border-[#E10D19]"
             />
           </div>
@@ -163,7 +258,8 @@ export function LoginSignupPage({
               required
               value={password}
               onChange={(e) => setPassword(e.target.value)}
-              placeholder="Password"
+              placeholder={mode === 'signup' ? 'Password (min 8 characters)' : 'Password'}
+              autoComplete={mode === 'signup' ? 'new-password' : 'current-password'}
               className="w-full pl-10 pr-4 py-3 rounded-xl bg-[#FAFAFB] border border-neutral-200 text-sm text-[#111113] focus:outline-none focus:ring-2 focus:ring-[#E10D19]/25 focus:border-[#E10D19]"
             />
           </div>
@@ -212,8 +308,10 @@ export function LoginSignupPage({
 
           <button
             type="submit"
-            className="cursor-pointer w-full py-3.5 rounded-full bg-[#E10D19] hover:bg-[#C30B16] text-white font-bold text-[15px] transition-colors shadow-[0_10px_22px_rgba(225,13,25,0.24)] mt-2"
+            disabled={submitting || demoLoading}
+            className="cursor-pointer w-full py-3.5 rounded-full bg-[#E10D19] hover:bg-[#C30B16] disabled:opacity-60 text-white font-bold text-[15px] inline-flex items-center justify-center gap-2 transition-colors shadow-[0_10px_22px_rgba(225,13,25,0.24)] mt-2"
           >
+            {submitting && <Loader2 className="w-4 h-4 animate-spin" />}
             {mode === 'signup' ? 'Create Free Account' : 'Sign In'}
           </button>
         </form>
@@ -221,9 +319,11 @@ export function LoginSignupPage({
         <div className="mt-6 pt-5 border-t border-neutral-100">
           <button
             type="button"
-            onClick={() => onAuthenticated({ ...DEFAULT_STUDENT_PROFILE, plan: selectedPlan })}
-            className="cursor-pointer w-full py-2.5 rounded-full border border-neutral-300 hover:border-[#111113] text-[14px] font-semibold text-[#18181B] transition-colors"
+            disabled={submitting || demoLoading}
+            onClick={handleDemoLogin}
+            className="cursor-pointer w-full py-2.5 rounded-full border border-neutral-300 hover:border-[#111113] disabled:opacity-60 text-[14px] font-semibold text-[#18181B] inline-flex items-center justify-center gap-2 transition-colors"
           >
+            {demoLoading && <Loader2 className="w-4 h-4 animate-spin" />}
             Continue as Daniel (Demo)
           </button>
         </div>

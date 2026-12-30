@@ -1,5 +1,7 @@
 import { useState } from 'react';
 import { Menu, X } from 'lucide-react';
+import { Megaphone } from 'lucide-react';
+import { useBranding } from '../lib/BrandingContext';
 import type { AppRoute } from '../lib/redstarTypes';
 import { PWAInstallButton } from './PWAInstallButton';
 
@@ -8,8 +10,23 @@ interface RedstarMarkProps {
   size?: 'sm' | 'md' | 'lg';
 }
 
-/** Brand mark rendered as ★ redstar★ with crisp red star symbols everywhere. */
+/** Brand mark: shows admin-uploaded custom logo when present, otherwise ★ redstar★. */
 export function RedstarMark({ variant = 'dark', size = 'md' }: RedstarMarkProps) {
+  const { branding } = useBranding();
+
+  if (branding.hasCustomLogo && branding.logoUrl) {
+    const heightClass = size === 'sm' ? 'h-7' : size === 'lg' ? 'h-11' : 'h-9';
+    return (
+      <span className="inline-flex items-center gap-2 select-none whitespace-nowrap shrink-0 leading-none">
+        <img
+          src={branding.logoUrl}
+          alt="redstar logo"
+          className={`${heightClass} max-w-[180px] w-auto object-contain rounded-md`}
+        />
+      </span>
+    );
+  }
+
   const textClass =
     size === 'sm' ? 'text-[19px]' : size === 'lg' ? 'text-[28px]' : 'text-[22px]';
   const starClass =
@@ -24,6 +41,18 @@ export function RedstarMark({ variant = 'dark', size = 'md' }: RedstarMarkProps)
       </span>
       <span className={`text-[#E10D19] ${starClass}`} aria-hidden="true">★</span>
     </span>
+  );
+}
+
+export function AnnouncementBanner() {
+  const { branding } = useBranding();
+  if (!branding.announcement.trim()) return null;
+
+  return (
+    <div className="no-print bg-[#E10D19] text-white text-xs sm:text-[13px] font-semibold px-4 py-2 text-center flex items-center justify-center gap-2">
+      <Megaphone className="w-3.5 h-3.5 shrink-0" />
+      <span>{branding.announcement}</span>
+    </div>
   );
 }
 

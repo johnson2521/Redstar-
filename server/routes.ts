@@ -25,6 +25,7 @@ import {
   findUserById,
   getAdminOverviewStats,
   getOrCreateDemoUser,
+  getSiteBranding,
   getStorageMode,
   getStoredAdminCredential,
   listAllRecordingsForAdmin,
@@ -34,9 +35,11 @@ import {
   seedSampleLecturesForUser,
   toPublicUser,
   updateRecording,
+  updateSiteBranding,
   updateTranscriptContent,
   updateUser,
   upsertTranscript,
+  type UserStatus,
 } from './db.ts';
 import {
   NoSpeechDetectedError,
@@ -159,6 +162,67 @@ apiRouter.post('/public/convert-notes', async (req, res) => {
   }
 });
 
+// Public branding (logo metadata + optional announcement banner)
+const ALLOWED_LOGO_MIMES = new Set(['image/png', 'image/jpeg', 'image/webp', 'image/gif']);
+
+function detectImageMimeFromMagicBytes(buf: Buffer): string | null {
+  if (buf.length < 12) return null;
+  // PNG: 89 50 4E 47 0D 0A 1A 0A
+  if (buf[0] === 0x89 && buf[1] === 0x50 && buf[2] === 0x4e && buf[3] === 0x47) return 'image/png';
+  // JPEG: FF D8 FF
+  if (buf[0] === 0xff && buf[1] === 0xd8 && buf[2] === 0xff) return 'image/jpeg';
+  // GIF: GIF87a or GIF89a
+  if (buf.subarray(0, 6).toString('ascii') === 'GIF87a' || buf.subarray(0, 6).toString('ascii') === 'GIF89a') {
+    return 'image/gif';
+  }
+  // WebP: RIFF....WEBP
+  if (
+    buf.subarray(0, 4).toString('ascii') === 'RIFF' &&
+    buf.subarray(8, 12).toString('ascii') === 'WEBP'
+  ) {
+    return 'image/webp';
+  }
+  return null;
+}
+
+function toPublicBranding(b: Awaited<ReturnType<typeof getSiteBranding>>) {
+  const hasCustomLogo = Boolean(b.logoBase64 && b.logoMimeType && ALLOWED_LOGO_MIMES.has(b.logoMimeType));
+  return {
+    hasCustomLogo,
+    logoUrl: hasCustomLogo ? `/api/public/logo?v=${encodeURIComponent(b.updatedAt || '1')}` : null,
+    announcement: b.announcement || '',
+    updatedAt: b.updatedAt || null,
+  };
+}
+
+apiRouter.get('/public/branding', async (_req, res) => {
+  try {
+    const branding = await getSiteBranding();
+    res.json(toPublicBranding(branding));
+  } catch (err) {
+    console.error('Public branding error:', err);
+    res.json({ hasCustomLogo: false, logoUrl: null, announcement: '', updatedAt: null });
+  }
+});
+
+apiRouter.get('/public/logo', async (_req, res) => {
+  try {
+    const branding = await getSiteBranding();
+    if (!branding.logoBase64 || !branding.logoMimeType || !ALLOWED_LOGO_MIMES.has(branding.logoMimeType)) {
+      res.status(404).send('No custom logo uploaded');
+      return;
+    }
+    const buf = Buffer.from(branding.logoBase64, 'base64');
+    res.setHeader('Content-Type', branding.logoMimeType);
+    res.setHeader('X-Content-Type-Options', 'nosniff');
+    res.setHeader('Cache-Control', 'public, max-age=300');
+    res.send(buf);
+  } catch (err) {
+    console.error('Serve logo error:', err);
+    res.status(500).send('Unable to load logo');
+  }
+});
+
 // -------- AUTH --------
 
 apiRouter.post('/auth/register', async (req, res) => {
@@ -166,7 +230,10 @@ apiRouter.post('/auth/register', async (req, res) => {
     const name = typeof req.body?.name === 'string' ? req.body.name.trim() : '';
     const email = typeof req.body?.email === 'string' ? req.body.email.trim().toLowerCase() : '';
     const password = typeof req.body?.password === 'string' ? req.body.password : '';
-    const rawPlan = typeof req.body?.plan === 'string' ? req.body.plan : 'free';
+    const school = typeof req.body?.school === 'string' ? req.body.school.trim().slice(0, 120) : '';
+    const department = typeof req.body?.department === 'string' ? req.body.department.trim().slice(0, 120) : '';
+    const level = typeof req.body?.level === 'string' ? req.body.level.trim().slice(0, 40) : '';
+    const rawPlan = typeof req.body?.plan === 'string' ? req.body.plan.trim().toLowerCase() : 'free';
     const plan: PlanId = rawPlan in PLANS ? (rawPlan as PlanId) : 'free';
 
     if (!name || name.length < 2) {
@@ -193,6 +260,9 @@ apiRouter.post('/auth/register', async (req, res) => {
       email,
       passwordHash: hashPassword(password),
       plan,
+      school,
+      department,
+      level,
     });
 
     const token = signToken(user.id, user.email);
@@ -216,6 +286,10 @@ apiRouter.post('/auth/login', async (req, res) => {
     const user = await findUserByEmail(email);
     if (!user || !verifyPassword(password, user.passwordHash)) {
       res.status(401).json({ error: 'Invalid email or password.' });
+      return;
+    }
+    if (user.status === 'suspended') {
+      res.status(403).json({ error: 'Your account has been suspended. Please contact the administrator.' });
       return;
     }
 
@@ -243,6 +317,10 @@ apiRouter.get('/auth/me', requireAuth, async (req: AuthRequest, res) => {
     const user = await findUserById(req.userId!);
     if (!user) {
       res.status(404).json({ error: 'Account not found.' });
+      return;
+    }
+    if (user.status === 'suspended') {
+      res.status(403).json({ error: 'Your account has been suspended.' });
       return;
     }
     res.json({ user: toPublicUser(user) });
@@ -803,10 +881,11 @@ apiRouter.post('/admin/login', async (req, res) => {
 
 apiRouter.get('/admin/overview', requireAdmin, async (req: AuthRequest, res) => {
   try {
-    const [stats, users, recordings] = await Promise.all([
+    const [stats, users, recordings, branding] = await Promise.all([
       getAdminOverviewStats(),
       listAllUsersForAdmin(),
-      listAllRecordingsForAdmin(60),
+      listAllRecordingsForAdmin(80),
+      getSiteBranding(),
     ]);
     const { configuredViaEnv } = getEnvAdminConfig();
     res.json({
@@ -815,6 +894,7 @@ apiRouter.get('/admin/overview', requireAdmin, async (req: AuthRequest, res) => 
       stats,
       users,
       recordings,
+      branding: toPublicBranding(branding),
     });
   } catch (err) {
     console.error('Admin overview error:', err);
@@ -822,15 +902,133 @@ apiRouter.get('/admin/overview', requireAdmin, async (req: AuthRequest, res) => 
   }
 });
 
+// Admin manually creates a student account
+apiRouter.post('/admin/users', requireAdmin, async (req: AuthRequest, res) => {
+  try {
+    const name = typeof req.body?.name === 'string' ? req.body.name.trim() : '';
+    const email = typeof req.body?.email === 'string' ? req.body.email.trim().toLowerCase() : '';
+    const password = typeof req.body?.password === 'string' ? req.body.password : '';
+    const school = typeof req.body?.school === 'string' ? req.body.school.trim().slice(0, 120) : '';
+    const department = typeof req.body?.department === 'string' ? req.body.department.trim().slice(0, 120) : '';
+    const level = typeof req.body?.level === 'string' ? req.body.level.trim().slice(0, 40) : '';
+    const rawPlan = typeof req.body?.plan === 'string' ? req.body.plan.trim().toLowerCase() : 'free';
+    const plan: PlanId = rawPlan in PLANS ? (rawPlan as PlanId) : 'free';
+
+    if (name.length < 2) {
+      res.status(400).json({ error: 'Student full name is required.' });
+      return;
+    }
+    if (!isValidEmail(email)) {
+      res.status(400).json({ error: 'Please enter a valid email address.' });
+      return;
+    }
+    if (password.length < 8) {
+      res.status(400).json({ error: 'Temporary password must be at least 8 characters.' });
+      return;
+    }
+
+    const existing = await findUserByEmail(email);
+    if (existing) {
+      res.status(409).json({ error: 'A student account with that email already exists.' });
+      return;
+    }
+
+    const created = await createUser({
+      name,
+      email,
+      passwordHash: hashPassword(password),
+      plan,
+      school,
+      department,
+      level,
+    });
+    res.status(201).json({ user: toPublicUser(created) });
+  } catch (err) {
+    console.error('Admin create user error:', err);
+    res.status(500).json({ error: 'Unable to create student account.' });
+  }
+});
+
+// Admin edits student details, plan, status (active/suspended), or resets password
 apiRouter.patch('/admin/users/:id', requireAdmin, async (req: AuthRequest, res) => {
   try {
     const userId = req.params.id!;
-    const rawPlan = typeof req.body?.plan === 'string' ? req.body.plan : '';
-    if (!(rawPlan in PLANS)) {
-      res.status(400).json({ error: 'Plan must be free, student, or pro.' });
+    const existing = await findUserById(userId);
+    if (!existing) {
+      res.status(404).json({ error: 'Student account not found.' });
       return;
     }
-    const updated = await updateUser(userId, { plan: rawPlan as PlanId });
+
+    const updates: Parameters<typeof updateUser>[1] = {};
+
+    if (typeof req.body?.name === 'string') {
+      const name = req.body.name.trim();
+      if (name.length < 2 || name.length > 100) {
+        res.status(400).json({ error: 'Name must be between 2 and 100 characters.' });
+        return;
+      }
+      updates.name = name;
+    }
+
+    if (typeof req.body?.email === 'string') {
+      const email = req.body.email.trim().toLowerCase();
+      if (!isValidEmail(email)) {
+        res.status(400).json({ error: 'Please enter a valid email address.' });
+        return;
+      }
+      if (email !== existing.email.toLowerCase()) {
+        const dup = await findUserByEmail(email);
+        if (dup) {
+          res.status(409).json({ error: 'That email is already assigned to another student.' });
+          return;
+        }
+        updates.email = email;
+      }
+    }
+
+    if (typeof req.body?.school === 'string') {
+      updates.school = req.body.school.trim().slice(0, 120);
+    }
+    if (typeof req.body?.department === 'string') {
+      updates.department = req.body.department.trim().slice(0, 120);
+    }
+    if (typeof req.body?.level === 'string') {
+      updates.level = req.body.level.trim().slice(0, 40);
+    }
+    if (typeof req.body?.averageGrade === 'string') {
+      const allowedGrades = ['A+', 'A', 'A-', 'B+', 'B', 'B-', 'C+', 'C', 'D', 'F'];
+      if (allowedGrades.includes(req.body.averageGrade.trim())) {
+        updates.averageGrade = req.body.averageGrade.trim();
+      }
+    }
+
+    if (typeof req.body?.plan === 'string') {
+      const rawPlan = req.body.plan.trim().toLowerCase();
+      if (!(rawPlan in PLANS)) {
+        res.status(400).json({ error: 'Plan must be free, student, payg, or pro.' });
+        return;
+      }
+      updates.plan = rawPlan as PlanId;
+    }
+
+    if (typeof req.body?.status === 'string') {
+      const rawStatus = req.body.status.trim().toLowerCase();
+      if (rawStatus !== 'active' && rawStatus !== 'suspended') {
+        res.status(400).json({ error: 'Status must be active or suspended.' });
+        return;
+      }
+      updates.status = rawStatus as UserStatus;
+    }
+
+    if (typeof req.body?.newPassword === 'string' && req.body.newPassword.length > 0) {
+      if (req.body.newPassword.length < 8) {
+        res.status(400).json({ error: 'New password must be at least 8 characters.' });
+        return;
+      }
+      updates.passwordHash = hashPassword(req.body.newPassword);
+    }
+
+    const updated = await updateUser(userId, updates);
     if (!updated) {
       res.status(404).json({ error: 'Student account not found.' });
       return;
@@ -838,7 +1036,7 @@ apiRouter.patch('/admin/users/:id', requireAdmin, async (req: AuthRequest, res) 
     res.json({ user: toPublicUser(updated) });
   } catch (err) {
     console.error('Admin update user error:', err);
-    res.status(500).json({ error: 'Unable to update student plan.' });
+    res.status(500).json({ error: 'Unable to update student account.' });
   }
 });
 
@@ -867,5 +1065,68 @@ apiRouter.delete('/admin/recordings/:id', requireAdmin, async (req: AuthRequest,
   } catch (err) {
     console.error('Admin delete recording error:', err);
     res.status(500).json({ error: 'Unable to delete recording.' });
+  }
+});
+
+// Admin custom logo upload (strict raster image validation, max 2 MB, no SVG to prevent XSS)
+apiRouter.post('/admin/branding/logo', requireAdmin, async (req: AuthRequest, res) => {
+  try {
+    const rawData = typeof req.body?.imageBase64 === 'string' ? req.body.imageBase64.trim() : '';
+    const declaredMime = typeof req.body?.mimeType === 'string' ? req.body.mimeType.trim().toLowerCase() : '';
+    if (!rawData) {
+      res.status(400).json({ error: 'Please choose an image file to upload.' });
+      return;
+    }
+    const cleanBase64 = rawData.replace(/^data:[^;]+;base64,/i, '').trim();
+    const buf = Buffer.from(cleanBase64, 'base64');
+    if (buf.length < 32) {
+      res.status(400).json({ error: 'The selected image appears to be empty or corrupted.' });
+      return;
+    }
+    if (buf.length > 2 * 1024 * 1024) {
+      res.status(413).json({ error: 'Logo image must be 2 MB or smaller.' });
+      return;
+    }
+
+    const detectedMime = detectImageMimeFromMagicBytes(buf);
+    if (!detectedMime || !ALLOWED_LOGO_MIMES.has(detectedMime)) {
+      res.status(400).json({ error: 'Unsupported logo format. Please upload a PNG, JPG, WebP, or GIF image.' });
+      return;
+    }
+    if (declaredMime && ALLOWED_LOGO_MIMES.has(declaredMime) && declaredMime !== detectedMime) {
+      res.status(400).json({ error: 'Image file extension does not match its content. Please upload a valid PNG, JPG, WebP, or GIF.' });
+      return;
+    }
+
+    const saved = await updateSiteBranding({
+      logoBase64: buf.toString('base64'),
+      logoMimeType: detectedMime,
+    });
+    res.json({ branding: toPublicBranding(saved) });
+  } catch (err) {
+    console.error('Admin upload logo error:', err);
+    res.status(500).json({ error: 'Unable to save logo right now.' });
+  }
+});
+
+apiRouter.delete('/admin/branding/logo', requireAdmin, async (_req: AuthRequest, res) => {
+  try {
+    const saved = await updateSiteBranding({ logoBase64: null, logoMimeType: null });
+    res.json({ branding: toPublicBranding(saved) });
+  } catch (err) {
+    console.error('Admin reset logo error:', err);
+    res.status(500).json({ error: 'Unable to reset logo.' });
+  }
+});
+
+apiRouter.patch('/admin/branding/announcement', requireAdmin, async (req: AuthRequest, res) => {
+  try {
+    const announcement =
+      typeof req.body?.announcement === 'string' ? req.body.announcement.trim().slice(0, 240) : '';
+    const saved = await updateSiteBranding({ announcement });
+    res.json({ branding: toPublicBranding(saved) });
+  } catch (err) {
+    console.error('Admin announcement error:', err);
+    res.status(500).json({ error: 'Unable to save announcement.' });
   }
 });

@@ -1,6 +1,7 @@
 import { useEffect, useState } from 'react';
-import { BrandHeader, SiteFooter } from './components/Brand';
+import { AnnouncementBanner, BrandHeader, SiteFooter } from './components/Brand';
 import { OfflineIndicator } from './components/OfflineIndicator';
+import { BrandingProvider } from './lib/BrandingContext';
 import { DEFAULT_STUDENT_PROFILE, INITIAL_NOTES } from './lib/mockNotes';
 import type {
   AppRoute,
@@ -182,14 +183,16 @@ export default function App() {
   const activeProfile = profile ?? DEFAULT_STUDENT_PROFILE;
 
   return (
-    <div className="min-h-screen flex flex-col bg-white">
-      <OfflineIndicator />
-      <BrandHeader
-        activeRoute={route}
-        isSignedIn={Boolean(profile)}
-        onNavigate={handleNavigate}
-        onStartFree={handleStartFree}
-      />
+    <BrandingProvider>
+      <div className="min-h-screen flex flex-col bg-white">
+        <OfflineIndicator />
+        <AnnouncementBanner />
+        <BrandHeader
+          activeRoute={route}
+          isSignedIn={Boolean(profile)}
+          onNavigate={handleNavigate}
+          onStartFree={handleStartFree}
+        />
 
       {toast && (
         <div className="no-print fixed bottom-6 right-6 z-50 px-5 py-3 rounded-full bg-[#0E0E10] text-white text-sm font-semibold shadow-xl">
@@ -252,7 +255,8 @@ export default function App() {
         )}
       </main>
 
-      <SiteFooter onNavigate={handleNavigate} />
-    </div>
+        <SiteFooter onNavigate={handleNavigate} />
+      </div>
+    </BrandingProvider>
   );
 }

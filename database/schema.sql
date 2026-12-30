@@ -6,8 +6,12 @@ CREATE TABLE IF NOT EXISTS users (
   name TEXT NOT NULL,
   email TEXT NOT NULL UNIQUE,
   password_hash TEXT NOT NULL,
-  plan TEXT NOT NULL DEFAULT 'free' CHECK (plan IN ('free', 'student', 'pro')),
+  plan TEXT NOT NULL DEFAULT 'free' CHECK (plan IN ('free', 'student', 'pro', 'payg')),
   average_grade TEXT NOT NULL DEFAULT 'A+',
+  school TEXT NOT NULL DEFAULT '',
+  department TEXT NOT NULL DEFAULT '',
+  level TEXT NOT NULL DEFAULT '',
+  status TEXT NOT NULL DEFAULT 'active' CHECK (status IN ('active', 'suspended')),
   is_demo BOOLEAN NOT NULL DEFAULT FALSE,
   created_at TIMESTAMPTZ NOT NULL DEFAULT NOW(),
   updated_at TIMESTAMPTZ NOT NULL DEFAULT NOW()
@@ -50,7 +54,7 @@ CREATE INDEX IF NOT EXISTS idx_transcripts_recording_id ON transcripts(recording
 CREATE TABLE IF NOT EXISTS subscriptions (
   id TEXT PRIMARY KEY,
   user_id TEXT NOT NULL UNIQUE REFERENCES users(id) ON DELETE CASCADE,
-  plan TEXT NOT NULL CHECK (plan IN ('free', 'student', 'pro')),
+  plan TEXT NOT NULL CHECK (plan IN ('free', 'student', 'payg', 'pro')),
   price_monthly_cents INTEGER NOT NULL,
   max_hours INTEGER, -- NULL means unlimited (Pro Plan)
   status TEXT NOT NULL DEFAULT 'active' CHECK (status IN ('active', 'cancelled')),
