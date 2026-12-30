@@ -4,7 +4,8 @@ export type AppRoute =
   | 'auth'
   | 'dashboard'
   | 'record'
-  | 'note';
+  | 'note'
+  | 'admin';
 
 export type SubscriptionTier = 'Free' | 'Student' | 'Pay-as-you-go';
 

@@ -52,6 +52,9 @@ export function SiteFooter({ onNavigate }: SiteFooterProps) {
             <button type="button" onClick={() => onNavigate('auth')} className="cursor-pointer hover:text-[#E10D19]">
               Login
             </button>
+            <button type="button" onClick={() => onNavigate('admin')} className="cursor-pointer hover:text-[#E10D19]">
+              Admin
+            </button>
           </div>
         ) : (
           <span className="text-[12px] text-[#71717A]">Made for Nigerian students</span>

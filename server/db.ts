@@ -70,11 +70,18 @@ export interface SubscriptionRecord {
   updatedAt: string;
 }
 
+export interface AdminCredentialRecord {
+  email: string;
+  passwordHash: string;
+  updatedAt: string;
+}
+
 interface StoreShape {
   users: UserRecord[];
   recordings: RecordingRecord[];
   transcripts: TranscriptRecord[];
   subscriptions: SubscriptionRecord[];
+  adminCredential?: AdminCredentialRecord | null;
 }
 
 const usePostgres = Boolean(process.env.DATABASE_URL && process.env.DATABASE_URL.trim().length > 0);
@@ -897,4 +904,303 @@ export async function getOrCreateDemoUser(): Promise<UserRecord> {
   }
   await seedSampleLecturesForUser(user.id);
   return user;
+}
+
+// ---------- ADMIN CREDENTIAL & PANEL QUERIES ----------
+
+let appSettingsTableReady = false;
+async function ensureAppSettingsTable(): Promise<void> {
+  if (!pgPool || appSettingsTableReady) return;
+  await pgPool.query(
+    `CREATE TABLE IF NOT EXISTS app_settings (
+       key TEXT PRIMARY KEY,
+       value_json TEXT NOT NULL,
+       updated_at TIMESTAMPTZ NOT NULL DEFAULT NOW()
+     )`,
+  );
+  appSettingsTableReady = true;
+}
+
+export async function getStoredAdminCredential(): Promise<AdminCredentialRecord | null> {
+  if (pgPool) {
+    await ensureAppSettingsTable();
+    const res = await pgPool.query(
+      `SELECT value_json FROM app_settings WHERE key = $1 LIMIT 1`,
+      ['admin_credential'],
+    );
+    const raw = res.rows[0]?.value_json;
+    if (!raw) return null;
+    try {
+      const parsed = JSON.parse(String(raw)) as AdminCredentialRecord;
+      if (!parsed.email || !parsed.passwordHash) return null;
+      return parsed;
+    } catch {
+      return null;
+    }
+  }
+  const store = readLocalStore();
+  return store.adminCredential && store.adminCredential.email && store.adminCredential.passwordHash
+    ? store.adminCredential
+    : null;
+}
+
+/** Atomically claims the initial admin credential ONLY when none exists yet. */
+export async function claimAdminCredentialAtomic(
+  email: string,
+  passwordHash: string,
+): Promise<{ claimed: boolean; credential?: AdminCredentialRecord }> {
+  const now = new Date().toISOString();
+  const record: AdminCredentialRecord = {
+    email: email.trim().toLowerCase(),
+    passwordHash,
+    updatedAt: now,
+  };
+
+  if (pgPool) {
+    await ensureAppSettingsTable();
+    const res = await pgPool.query(
+      `INSERT INTO app_settings (key, value_json, updated_at)
+       VALUES ($1, $2, $3)
+       ON CONFLICT (key) DO NOTHING
+       RETURNING key`,
+      ['admin_credential', JSON.stringify(record), now],
+    );
+    if (res.rowCount && res.rowCount > 0) {
+      return { claimed: true, credential: record };
+    }
+    return { claimed: false };
+  }
+
+  const store = readLocalStore();
+  if (store.adminCredential?.email && store.adminCredential?.passwordHash) {
+    return { claimed: false };
+  }
+  store.adminCredential = record;
+  writeLocalStore(store);
+  return { claimed: true, credential: record };
+}
+
+export interface AdminUserRow {
+  id: string;
+  name: string;
+  email: string;
+  plan: PlanId;
+  averageGrade: string;
+  isDemo: boolean;
+  recordingsCount: number;
+  transcriptsCount: number;
+  createdAt: string;
+}
+
+export async function listAllUsersForAdmin(): Promise<AdminUserRow[]> {
+  if (pgPool) {
+    const res = await pgPool.query(
+      `SELECT u.id, u.name, u.email, u.plan, u.average_grade, u.is_demo, u.created_at,
+              COUNT(DISTINCT r.id)::int AS recordings_count,
+              COUNT(DISTINCT t.id)::int AS transcripts_count
+       FROM users u
+       LEFT JOIN recordings r ON r.user_id = u.id
+       LEFT JOIN transcripts t ON t.user_id = u.id
+       GROUP BY u.id
+       ORDER BY u.created_at DESC`,
+    );
+    return res.rows.map((row) => ({
+      id: String(row.id),
+      name: String(row.name),
+      email: String(row.email),
+      plan: String(row.plan) as PlanId,
+      averageGrade: String(row.average_grade),
+      isDemo: Boolean(row.is_demo),
+      recordingsCount: Number(row.recordings_count || 0),
+      transcriptsCount: Number(row.transcripts_count || 0),
+      createdAt: new Date(String(row.created_at)).toISOString(),
+    }));
+  }
+
+  const store = readLocalStore();
+  const recCounts = new Map<string, number>();
+  const trCounts = new Map<string, number>();
+  for (const r of store.recordings) {
+    recCounts.set(r.userId, (recCounts.get(r.userId) || 0) + 1);
+  }
+  for (const t of store.transcripts) {
+    trCounts.set(t.userId, (trCounts.get(t.userId) || 0) + 1);
+  }
+  return [...store.users]
+    .sort((a, b) => new Date(b.createdAt).getTime() - new Date(a.createdAt).getTime())
+    .map((u) => ({
+      id: u.id,
+      name: u.name,
+      email: u.email,
+      plan: u.plan,
+      averageGrade: u.averageGrade,
+      isDemo: u.isDemo,
+      recordingsCount: recCounts.get(u.id) || 0,
+      transcriptsCount: trCounts.get(u.id) || 0,
+      createdAt: u.createdAt,
+    }));
+}
+
+export async function deleteUserByAdmin(userId: string): Promise<boolean> {
+  if (pgPool) {
+    const recRes = await pgPool.query(
+      `SELECT file_name FROM recordings WHERE user_id = $1`,
+      [userId],
+    );
+    const delRes = await pgPool.query(`DELETE FROM users WHERE id = $1`, [userId]);
+    if (!delRes.rowCount) return false;
+    for (const row of recRes.rows) {
+      const fn = row.file_name ? String(row.file_name) : null;
+      if (fn && !fn.startsWith('sample-')) {
+        deleteAudioFile(fn);
+      }
+    }
+    return true;
+  }
+
+  const store = readLocalStore();
+  const exists = store.users.some((u) => u.id === userId);
+  if (!exists) return false;
+  const userRecs = store.recordings.filter((r) => r.userId === userId);
+  store.users = store.users.filter((u) => u.id !== userId);
+  store.recordings = store.recordings.filter((r) => r.userId !== userId);
+  store.transcripts = store.transcripts.filter((t) => t.userId !== userId);
+  store.subscriptions = store.subscriptions.filter((s) => s.userId !== userId);
+  writeLocalStore(store);
+  for (const r of userRecs) {
+    if (r.fileName && !r.fileName.startsWith('sample-')) {
+      deleteAudioFile(r.fileName);
+    }
+  }
+  return true;
+}
+
+export interface AdminRecordingRow {
+  id: string;
+  userId: string;
+  userName: string;
+  userEmail: string;
+  title: string;
+  course: string;
+  recordedDate: string;
+  durationSeconds: number;
+  status: RecordingStatus;
+  hasTranscript: boolean;
+  createdAt: string;
+}
+
+export async function listAllRecordingsForAdmin(limit = 50): Promise<AdminRecordingRow[]> {
+  const safeLimit = Math.max(1, Math.min(200, Math.floor(limit)));
+  if (pgPool) {
+    const res = await pgPool.query(
+      `SELECT r.id, r.user_id, r.title, r.course, r.recorded_date, r.duration_seconds,
+              r.status, r.created_at, u.name AS user_name, u.email AS user_email,
+              (t.id IS NOT NULL) AS has_transcript
+       FROM recordings r
+       JOIN users u ON u.id = r.user_id
+       LEFT JOIN transcripts t ON t.recording_id = r.id
+       ORDER BY r.created_at DESC
+       LIMIT $1`,
+      [safeLimit],
+    );
+    return res.rows.map((row) => ({
+      id: String(row.id),
+      userId: String(row.user_id),
+      userName: String(row.user_name),
+      userEmail: String(row.user_email),
+      title: String(row.title),
+      course: String(row.course || 'General'),
+      recordedDate: String(row.recorded_date),
+      durationSeconds: Number(row.duration_seconds || 0),
+      status: String(row.status) as RecordingStatus,
+      hasTranscript: Boolean(row.has_transcript),
+      createdAt: new Date(String(row.created_at)).toISOString(),
+    }));
+  }
+
+  const store = readLocalStore();
+  const userMap = new Map(store.users.map((u) => [u.id, u]));
+  const trRecIds = new Set(store.transcripts.map((t) => t.recordingId));
+  return [...store.recordings]
+    .sort((a, b) => new Date(b.createdAt).getTime() - new Date(a.createdAt).getTime())
+    .slice(0, safeLimit)
+    .map((r) => {
+      const owner = userMap.get(r.userId);
+      return {
+        id: r.id,
+        userId: r.userId,
+        userName: owner?.name || 'Unknown',
+        userEmail: owner?.email || '',
+        title: r.title,
+        course: r.course,
+        recordedDate: r.recordedDate,
+        durationSeconds: r.durationSeconds,
+        status: r.status,
+        hasTranscript: trRecIds.has(r.id),
+        createdAt: r.createdAt,
+      };
+    });
+}
+
+export async function deleteRecordingByAdmin(recordingId: string): Promise<boolean> {
+  if (pgPool) {
+    const recRes = await pgPool.query(
+      `SELECT file_name FROM recordings WHERE id = $1 LIMIT 1`,
+      [recordingId],
+    );
+    if (!recRes.rows[0]) return false;
+    await pgPool.query(`DELETE FROM recordings WHERE id = $1`, [recordingId]);
+    const fn = recRes.rows[0].file_name ? String(recRes.rows[0].file_name) : null;
+    if (fn && !fn.startsWith('sample-')) {
+      deleteAudioFile(fn);
+    }
+    return true;
+  }
+
+  const store = readLocalStore();
+  const target = store.recordings.find((r) => r.id === recordingId);
+  if (!target) return false;
+  store.recordings = store.recordings.filter((r) => r.id !== recordingId);
+  store.transcripts = store.transcripts.filter((t) => t.recordingId !== recordingId);
+  writeLocalStore(store);
+  if (target.fileName && !target.fileName.startsWith('sample-')) {
+    deleteAudioFile(target.fileName);
+  }
+  return true;
+}
+
+export async function getAdminOverviewStats() {
+  const users = await listAllUsersForAdmin();
+  const planBreakdown = { free: 0, student: 0, pro: 0 };
+  let totalRecordings = 0;
+  let totalTranscripts = 0;
+  for (const u of users) {
+    if (u.plan === 'student') planBreakdown.student += 1;
+    else if (u.plan === 'pro') planBreakdown.pro += 1;
+    else planBreakdown.free += 1;
+    totalRecordings += u.recordingsCount;
+    totalTranscripts += u.transcriptsCount;
+  }
+
+  let totalDurationSeconds = 0;
+  if (pgPool) {
+    const res = await pgPool.query(`SELECT COALESCE(SUM(duration_seconds), 0)::int AS total_sec FROM recordings`);
+    totalDurationSeconds = Number(res.rows[0]?.total_sec || 0);
+  } else {
+    const store = readLocalStore();
+    totalDurationSeconds = store.recordings.reduce((sum, r) => sum + (r.durationSeconds || 0), 0);
+  }
+
+  return {
+    totalStudents: users.length,
+    totalRecordings,
+    totalTranscripts,
+    totalMinutesRecorded: Math.round(totalDurationSeconds / 60),
+    planBreakdown,
+    storageMode: getStorageMode(),
+    transcriptionConfigured: Boolean(
+      process.env.GEMINI_API_KEY?.trim() &&
+        process.env.GEMINI_API_KEY.trim() !== 'MY_GEMINI_API_KEY',
+    ),
+  };
 }

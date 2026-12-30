@@ -12,12 +12,20 @@ const TOKEN_TTL_MS = 7 * 24 * 60 * 60 * 1000; // 7 days
 export interface AuthTokenPayload {
   userId: string;
   email: string;
+  role?: 'user' | 'admin';
   exp: number;
 }
 
 export interface AuthRequest extends Request {
   userId?: string;
   userEmail?: string;
+  userRole?: 'user' | 'admin';
+}
+
+export function safeEqualString(a: string, b: string): boolean {
+  const hashA = crypto.createHash('sha256').update(a, 'utf-8').digest();
+  const hashB = crypto.createHash('sha256').update(b, 'utf-8').digest();
+  return crypto.timingSafeEqual(hashA, hashB);
 }
 
 export function hashPassword(password: string): string {
@@ -42,7 +50,25 @@ export function signToken(userId: string, email: string): string {
   const payload: AuthTokenPayload = {
     userId,
     email,
+    role: 'user',
     exp: Date.now() + TOKEN_TTL_MS,
+  };
+  const payloadB64 = Buffer.from(JSON.stringify(payload), 'utf-8').toString('base64url');
+  const signature = crypto
+    .createHmac('sha256', SESSION_SECRET)
+    .update(payloadB64)
+    .digest('base64url');
+  return `${payloadB64}.${signature}`;
+}
+
+const ADMIN_TOKEN_TTL_MS = 12 * 60 * 60 * 1000; // 12 hours
+
+export function signAdminToken(email: string): string {
+  const payload: AuthTokenPayload = {
+    userId: 'admin',
+    email: email.trim().toLowerCase(),
+    role: 'admin',
+    exp: Date.now() + ADMIN_TOKEN_TTL_MS,
   };
   const payloadB64 = Buffer.from(JSON.stringify(payload), 'utf-8').toString('base64url');
   const signature = crypto
@@ -93,5 +119,24 @@ export function requireAuth(req: AuthRequest, res: Response, next: NextFunction)
   }
   req.userId = payload.userId;
   req.userEmail = payload.email;
+  req.userRole = payload.role || 'user';
+  next();
+}
+
+export function requireAdmin(req: AuthRequest, res: Response, next: NextFunction): void {
+  const authHeader = req.headers.authorization;
+  if (!authHeader || !authHeader.startsWith('Bearer ')) {
+    res.status(401).json({ error: 'Admin sign-in required.' });
+    return;
+  }
+  const token = authHeader.slice('Bearer '.length).trim();
+  const payload = verifyToken(token);
+  if (!payload || payload.role !== 'admin') {
+    res.status(403).json({ error: 'Admin access required.' });
+    return;
+  }
+  req.userId = payload.userId;
+  req.userEmail = payload.email;
+  req.userRole = 'admin';
   next();
 }

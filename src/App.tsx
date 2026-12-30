@@ -8,6 +8,7 @@ import type {
   StudentProfile,
   SubscriptionTier,
 } from './lib/redstarTypes';
+import { AdminPage } from './pages/AdminPage';
 import { HomePage } from './pages/HomePage';
 import { LoginSignupPage } from './pages/LoginSignupPage';
 import { NoteDetailPage } from './pages/NoteDetailPage';
@@ -40,7 +41,12 @@ function loadProfile(): StudentProfile | null {
 }
 
 export default function App() {
-  const [route, setRoute] = useState<AppRoute>('home');
+  const [route, setRoute] = useState<AppRoute>(() => {
+    if (typeof window !== 'undefined' && window.location.pathname.replace(/\/+$/, '') === '/admin') {
+      return 'admin';
+    }
+    return 'home';
+  });
   const [authMode, setAuthMode] = useState<'signup' | 'login'>('signup');
   const [profile, setProfile] = useState<StudentProfile | null>(() => loadProfile());
   const [selectedPlan, setSelectedPlan] = useState<SubscriptionTier>(
@@ -75,9 +81,27 @@ export default function App() {
     window.setTimeout(() => setToast(null), 2800);
   };
 
+  useEffect(() => {
+    const onPopState = () => {
+      if (window.location.pathname.replace(/\/+$/, '') === '/admin') {
+        setRoute('admin');
+      } else {
+        setRoute((curr) => (curr === 'admin' ? 'home' : curr));
+      }
+    };
+    window.addEventListener('popstate', onPopState);
+    return () => window.removeEventListener('popstate', onPopState);
+  }, []);
+
   const handleNavigate = (nextRoute: AppRoute, sectionId?: string) => {
     if (nextRoute === 'auth') {
       setAuthMode('login');
+    }
+    if (typeof window !== 'undefined') {
+      const targetPath = nextRoute === 'admin' ? '/admin' : '/';
+      if (window.location.pathname !== targetPath) {
+        window.history.pushState({}, '', targetPath);
+      }
     }
     setRoute(nextRoute);
     if (sectionId) {
@@ -216,6 +240,14 @@ export default function App() {
             plan={activeProfile.plan}
             onBack={() => handleNavigate('dashboard')}
             onSave={handleSaveNote}
+          />
+        )}
+
+        {route === 'admin' && (
+          <AdminPage
+            localNotes={notes}
+            onOpenNote={handleOpenNote}
+            onBackHome={() => handleNavigate('home')}
           />
         )}
       </main>

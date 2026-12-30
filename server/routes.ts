@@ -1,18 +1,34 @@
 import { Router } from 'express';
 import { readAudioBuffer, saveBase64Audio, resolveSafeAudioPath } from './audio.ts';
-import { hashPassword, requireAuth, signToken, verifyPassword, type AuthRequest } from './auth.ts';
+import {
+  hashPassword,
+  requireAdmin,
+  requireAuth,
+  safeEqualString,
+  signAdminToken,
+  signToken,
+  verifyPassword,
+  type AuthRequest,
+} from './auth.ts';
 import { PLANS, type PlanId } from './config.ts';
 import {
+  claimAdminCredentialAtomic,
   createRecording,
   createUser,
   deleteRecording,
+  deleteRecordingByAdmin,
+  deleteUserByAdmin,
   findRecordingById,
   findTranscriptById,
   findTranscriptByRecording,
   findUserByEmail,
   findUserById,
+  getAdminOverviewStats,
   getOrCreateDemoUser,
   getStorageMode,
+  getStoredAdminCredential,
+  listAllRecordingsForAdmin,
+  listAllUsersForAdmin,
   listRecordingsByUser,
   listTranscriptsByUser,
   seedSampleLecturesForUser,
@@ -644,5 +660,212 @@ apiRouter.get('/transcripts/:id/download', requireAuth, async (req: AuthRequest,
   } catch (err) {
     console.error('Download transcript error:', err);
     res.status(500).json({ error: 'Unable to download transcript.' });
+  }
+});
+
+// -------- ADMIN PANEL (PROTECTED) --------
+
+const adminAuthBuckets = new Map<string, { count: number; resetAt: number }>();
+function checkAdminAuthRateLimit(ip: string, maxRequests = 12, windowMs = 15 * 60_000): boolean {
+  const now = Date.now();
+  const bucket = adminAuthBuckets.get(ip);
+  if (!bucket || now > bucket.resetAt) {
+    adminAuthBuckets.set(ip, { count: 1, resetAt: now + windowMs });
+    return true;
+  }
+  if (bucket.count >= maxRequests) return false;
+  bucket.count += 1;
+  return true;
+}
+
+function getEnvAdminConfig() {
+  const envEmail = process.env.ADMIN_EMAIL?.trim().toLowerCase() || '';
+  const envPassword = process.env.ADMIN_PASSWORD?.trim() || '';
+  return { envEmail, envPassword, configuredViaEnv: Boolean(envPassword) };
+}
+
+// Public status check: tells UI whether to show Login or one-time first-run Setup form
+apiRouter.get('/admin/status', async (_req, res) => {
+  try {
+    const { envEmail, configuredViaEnv } = getEnvAdminConfig();
+    if (configuredViaEnv) {
+      res.json({
+        needsSetup: false,
+        configuredViaEnv: true,
+        adminEmailHint: envEmail || null,
+      });
+      return;
+    }
+    const stored = await getStoredAdminCredential();
+    res.json({
+      needsSetup: !stored,
+      configuredViaEnv: false,
+      adminEmailHint: stored?.email || null,
+    });
+  } catch (err) {
+    console.error('Admin status error:', err);
+    res.status(500).json({ error: 'Unable to check admin status.' });
+  }
+});
+
+// One-time atomic first-run admin setup (disabled whenever ADMIN_PASSWORD env var is set or already claimed)
+apiRouter.post('/admin/setup', async (req, res) => {
+  const clientIp = req.ip || req.socket.remoteAddress || 'unknown';
+  if (!checkAdminAuthRateLimit(clientIp, 10, 15 * 60_000)) {
+    res.status(429).json({ error: 'Too many attempts. Please wait and try again.' });
+    return;
+  }
+
+  try {
+    const { configuredViaEnv } = getEnvAdminConfig();
+    if (configuredViaEnv) {
+      res.status(409).json({ error: 'Admin password is already managed by server environment variables.' });
+      return;
+    }
+
+    const email = typeof req.body?.email === 'string' ? req.body.email.trim().toLowerCase() : '';
+    const password = typeof req.body?.password === 'string' ? req.body.password : '';
+
+    if (!isValidEmail(email)) {
+      res.status(400).json({ error: 'Please enter a valid admin email address.' });
+      return;
+    }
+    if (password.length < 8) {
+      res.status(400).json({ error: 'Admin password must be at least 8 characters.' });
+      return;
+    }
+
+    const passwordHash = hashPassword(password);
+    const result = await claimAdminCredentialAtomic(email, passwordHash);
+    if (!result.claimed) {
+      res.status(409).json({ error: 'Admin account has already been set up. Please sign in.' });
+      return;
+    }
+
+    const token = signAdminToken(email);
+    res.status(201).json({ token, adminEmail: email });
+  } catch (err) {
+    console.error('Admin setup error:', err);
+    res.status(500).json({ error: 'Unable to complete admin setup.' });
+  }
+});
+
+apiRouter.post('/admin/login', async (req, res) => {
+  const clientIp = req.ip || req.socket.remoteAddress || 'unknown';
+  if (!checkAdminAuthRateLimit(clientIp, 12, 15 * 60_000)) {
+    res.status(429).json({ error: 'Too many login attempts. Please wait 15 minutes and try again.' });
+    return;
+  }
+
+  try {
+    const email = typeof req.body?.email === 'string' ? req.body.email.trim().toLowerCase() : '';
+    const password = typeof req.body?.password === 'string' ? req.body.password : '';
+
+    if (!email || !password) {
+      res.status(400).json({ error: 'Admin email and password are required.' });
+      return;
+    }
+
+    const { envEmail, envPassword, configuredViaEnv } = getEnvAdminConfig();
+    if (configuredViaEnv) {
+      // Env ADMIN_PASSWORD always overrides any stored fallback hash
+      const emailOk = !envEmail || safeEqualString(email, envEmail);
+      const passOk = safeEqualString(password, envPassword);
+      if (!emailOk || !passOk) {
+        res.status(401).json({ error: 'Invalid admin credentials.' });
+        return;
+      }
+      const token = signAdminToken(envEmail || email);
+      res.json({ token, adminEmail: envEmail || email });
+      return;
+    }
+
+    const stored = await getStoredAdminCredential();
+    if (!stored) {
+      res.status(403).json({ error: 'Admin account is not set up yet. Complete first-run setup first.' });
+      return;
+    }
+
+    const emailOk = safeEqualString(email, stored.email.toLowerCase());
+    const passOk = verifyPassword(password, stored.passwordHash);
+    if (!emailOk || !passOk) {
+      res.status(401).json({ error: 'Invalid admin credentials.' });
+      return;
+    }
+
+    const token = signAdminToken(stored.email);
+    res.json({ token, adminEmail: stored.email });
+  } catch (err) {
+    console.error('Admin login error:', err);
+    res.status(500).json({ error: 'Unable to sign in right now.' });
+  }
+});
+
+apiRouter.get('/admin/overview', requireAdmin, async (req: AuthRequest, res) => {
+  try {
+    const [stats, users, recordings] = await Promise.all([
+      getAdminOverviewStats(),
+      listAllUsersForAdmin(),
+      listAllRecordingsForAdmin(60),
+    ]);
+    const { configuredViaEnv } = getEnvAdminConfig();
+    res.json({
+      adminEmail: req.userEmail,
+      configuredViaEnv,
+      stats,
+      users,
+      recordings,
+    });
+  } catch (err) {
+    console.error('Admin overview error:', err);
+    res.status(500).json({ error: 'Unable to load admin overview.' });
+  }
+});
+
+apiRouter.patch('/admin/users/:id', requireAdmin, async (req: AuthRequest, res) => {
+  try {
+    const userId = req.params.id!;
+    const rawPlan = typeof req.body?.plan === 'string' ? req.body.plan : '';
+    if (!(rawPlan in PLANS)) {
+      res.status(400).json({ error: 'Plan must be free, student, or pro.' });
+      return;
+    }
+    const updated = await updateUser(userId, { plan: rawPlan as PlanId });
+    if (!updated) {
+      res.status(404).json({ error: 'Student account not found.' });
+      return;
+    }
+    res.json({ user: toPublicUser(updated) });
+  } catch (err) {
+    console.error('Admin update user error:', err);
+    res.status(500).json({ error: 'Unable to update student plan.' });
+  }
+});
+
+apiRouter.delete('/admin/users/:id', requireAdmin, async (req: AuthRequest, res) => {
+  try {
+    const ok = await deleteUserByAdmin(req.params.id!);
+    if (!ok) {
+      res.status(404).json({ error: 'Student account not found.' });
+      return;
+    }
+    res.json({ ok: true });
+  } catch (err) {
+    console.error('Admin delete user error:', err);
+    res.status(500).json({ error: 'Unable to delete student account.' });
+  }
+});
+
+apiRouter.delete('/admin/recordings/:id', requireAdmin, async (req: AuthRequest, res) => {
+  try {
+    const ok = await deleteRecordingByAdmin(req.params.id!);
+    if (!ok) {
+      res.status(404).json({ error: 'Recording not found.' });
+      return;
+    }
+    res.json({ ok: true });
+  } catch (err) {
+    console.error('Admin delete recording error:', err);
+    res.status(500).json({ error: 'Unable to delete recording.' });
   }
 });
