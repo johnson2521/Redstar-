@@ -28,7 +28,10 @@ async function runMigrations() {
     return;
   }
 
-  const useSsl = process.env.DATABASE_SSL === 'true' || databaseUrl.includes('render.com');
+  const useSsl =
+    process.env.DATABASE_SSL === 'true' ||
+    databaseUrl.includes('sslmode=require') ||
+    databaseUrl.includes('.render.com');
   const pool = new Pool({
     connectionString: databaseUrl,
     ssl: useSsl ? { rejectUnauthorized: false } : false,

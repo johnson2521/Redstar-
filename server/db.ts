@@ -82,7 +82,10 @@ const usePostgres = Boolean(process.env.DATABASE_URL && process.env.DATABASE_URL
 let pgPool: Pool | null = null;
 if (usePostgres) {
   const connectionString = process.env.DATABASE_URL!.trim();
-  const useSsl = process.env.DATABASE_SSL === 'true' || connectionString.includes('render.com');
+  const useSsl =
+    process.env.DATABASE_SSL === 'true' ||
+    connectionString.includes('sslmode=require') ||
+    connectionString.includes('.render.com');
   pgPool = new Pool({
     connectionString,
     ssl: useSsl ? { rejectUnauthorized: false } : false,
