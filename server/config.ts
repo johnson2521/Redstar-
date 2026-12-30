@@ -4,7 +4,8 @@ import { fileURLToPath } from 'node:url';
 const __filename = fileURLToPath(import.meta.url);
 const __dirname = path.dirname(__filename);
 
-export const ROOT_DIR = path.resolve(__dirname, '..');
+// Use process.cwd() so paths stay valid when bundled to dist-server/server.mjs
+export const ROOT_DIR = process.cwd() || path.resolve(__dirname, '..');
 export const DATA_DIR = path.join(ROOT_DIR, 'data');
 export const UPLOAD_DIR = path.join(DATA_DIR, 'uploads');
 export const STORE_FILE = path.join(DATA_DIR, 'redstar-store.json');

@@ -9,21 +9,38 @@ dotenv.config();
 const __filename = fileURLToPath(import.meta.url);
 const __dirname = path.dirname(__filename);
 
+function resolveSchemaPath(): string {
+  const candidates = [
+    path.resolve(process.cwd(), 'database', 'schema.sql'),
+    path.join(__dirname, 'schema.sql'),
+    path.resolve(__dirname, '..', 'database', 'schema.sql'),
+  ];
+  for (const p of candidates) {
+    if (fs.existsSync(p)) return p;
+  }
+  return path.resolve(process.cwd(), 'database', 'schema.sql');
+}
+
 async function runMigrations() {
-  const databaseUrl = process.env.DATABASE_URL;
+  const databaseUrl = process.env.DATABASE_URL?.trim();
   if (!databaseUrl) {
-    console.error('DATABASE_URL is not set. Set DATABASE_URL in your environment before running migrations.');
-    process.exit(1);
+    console.log('DATABASE_URL is not set — skipping PostgreSQL migration (using local store fallback).');
+    return;
   }
 
   const useSsl = process.env.DATABASE_SSL === 'true' || databaseUrl.includes('render.com');
   const pool = new Pool({
     connectionString: databaseUrl,
     ssl: useSsl ? { rejectUnauthorized: false } : false,
+    connectionTimeoutMillis: 15000,
   });
 
   try {
-    const schemaPath = path.join(__dirname, 'schema.sql');
+    const schemaPath = resolveSchemaPath();
+    if (!fs.existsSync(schemaPath)) {
+      console.warn(`Schema file not found at ${schemaPath}; skipping migration.`);
+      return;
+    }
     const schemaSql = fs.readFileSync(schemaPath, 'utf-8');
     await pool.query(schemaSql);
     console.log('Redstar PostgreSQL schema migration completed successfully.');

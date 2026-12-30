@@ -1,22 +1,28 @@
 import { GoogleGenAI } from '@google/genai';
 
-const apiKey = process.env.GEMINI_API_KEY;
+let cachedAudioAi: GoogleGenAI | null = null;
+let cachedTextAi: GoogleGenAI | null = null;
 
-// Audio transcription uses v1beta for gemini-3.5-transcribe
-const audioAi = new GoogleGenAI({
-  apiKey,
-  apiVersion: 'v1beta',
-  httpOptions: {
-    headers: { 'User-Agent': 'aistudio-build' },
-  },
-});
-
-const textAi = new GoogleGenAI({
-  apiKey,
-  httpOptions: {
-    headers: { 'User-Agent': 'aistudio-build' },
-  },
-});
+function getClients(apiKey: string) {
+  if (!cachedAudioAi) {
+    cachedAudioAi = new GoogleGenAI({
+      apiKey,
+      apiVersion: 'v1beta',
+      httpOptions: {
+        headers: { 'User-Agent': 'aistudio-build' },
+      },
+    });
+  }
+  if (!cachedTextAi) {
+    cachedTextAi = new GoogleGenAI({
+      apiKey,
+      httpOptions: {
+        headers: { 'User-Agent': 'aistudio-build' },
+      },
+    });
+  }
+  return { audioAi: cachedAudioAi, textAi: cachedTextAi };
+}
 
 export interface TranscriptionResult {
   content: string;
@@ -29,12 +35,14 @@ export async function transcribeAudioBuffer(
   mimeType: string,
   title: string,
 ): Promise<TranscriptionResult> {
-  if (!process.env.GEMINI_API_KEY || process.env.GEMINI_API_KEY === 'MY_GEMINI_API_KEY') {
+  const apiKey = process.env.GEMINI_API_KEY?.trim();
+  if (!apiKey || apiKey === 'MY_GEMINI_API_KEY') {
     throw new Error(
       'Audio transcription is unavailable because GEMINI_API_KEY is not configured on the server.',
     );
   }
 
+  const { audioAi, textAi } = getClients(apiKey);
   const base64Audio = buffer.toString('base64');
 
   const interaction = await audioAi.interactions.create({

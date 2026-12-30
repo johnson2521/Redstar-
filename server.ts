@@ -15,6 +15,20 @@ const __dirname = path.dirname(__filename);
 const PORT = Number(process.env.PORT || 3000);
 const isProduction = process.env.NODE_ENV === 'production';
 
+function resolveDistDir(): string {
+  const candidates = [
+    path.resolve(process.cwd(), 'dist'),
+    path.resolve(__dirname, 'dist'),
+    path.resolve(__dirname, '..', 'dist'),
+  ];
+  for (const dir of candidates) {
+    if (fs.existsSync(path.join(dir, 'index.html'))) {
+      return dir;
+    }
+  }
+  return path.resolve(process.cwd(), 'dist');
+}
+
 async function startServer() {
   const app = express();
   app.set('trust proxy', 1);
@@ -23,13 +37,13 @@ async function startServer() {
   app.use(
     cors({
       origin(origin, callback) {
-        // Allow same-origin / server-to-server requests with no Origin header
         if (!origin) return callback(null, true);
         if (
           allowedOrigins.includes(origin) ||
           origin.includes('localhost') ||
           origin.includes('127.0.0.1') ||
-          origin.endsWith('.run.app')
+          origin.endsWith('.run.app') ||
+          origin.endsWith('.onrender.com')
         ) {
           return callback(null, true);
         }
@@ -55,17 +69,22 @@ async function startServer() {
     });
     app.use(vite.middlewares);
   } else {
-    const distDir = path.resolve(__dirname, 'dist');
+    const distDir = resolveDistDir();
     if (fs.existsSync(distDir)) {
       app.use(express.static(distDir));
       app.get('*', (_req, res) => {
         res.sendFile(path.join(distDir, 'index.html'));
       });
+    } else {
+      console.warn(`Warning: dist directory not found at ${distDir}. Run "npm run build" first.`);
+      app.get('*', (_req, res) => {
+        res.status(200).send('Redstar API is running. Build frontend with "npm run build".');
+      });
     }
   }
 
   app.listen(PORT, '0.0.0.0', () => {
-    console.log(`Redstar server listening on http://0.0.0.0:${PORT}`);
+    console.log(`Redstar server listening on http://0.0.0.0:${PORT} (${isProduction ? 'production' : 'development'})`);
   });
 }
 
