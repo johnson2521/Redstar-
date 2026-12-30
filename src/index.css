@@ -1,0 +1,93 @@
+@import "tailwindcss";
+
+@theme {
+  --font-display: "Plus Jakarta Sans", system-ui, -apple-system, sans-serif;
+  --font-sans: "DM Sans", system-ui, -apple-system, sans-serif;
+  --color-redstar-50: #fef2f2;
+  --color-redstar-100: #fde8e9;
+  --color-redstar-500: #e51924;
+  --color-redstar-600: #dc0d18;
+  --color-redstar-700: #b80a13;
+  --color-ink-950: #0c0c0e;
+  --color-ink-900: #141417;
+  --color-ink-800: #232328;
+  --color-ink-600: #52525b;
+}
+
+@layer base {
+  html {
+    font-family: var(--font-sans);
+    color: #111113;
+    background-color: #ffffff;
+    scroll-behavior: smooth;
+    -webkit-font-smoothing: antialiased;
+    -moz-osx-font-smoothing: grayscale;
+  }
+
+  h1, h2, h3, h4, .font-display {
+    font-family: var(--font-display);
+  }
+}
+
+.tabular-nums {
+  font-variant-numeric: tabular-nums;
+}
+
+.text-balance {
+  text-wrap: balance;
+}
+
+@keyframes waveBarPulse {
+  0%, 100% { transform: scaleY(0.32); }
+  50% { transform: scaleY(1); }
+}
+
+.wave-bar {
+  transform-origin: center;
+  animation: waveBarPulse 1.1s ease-in-out infinite;
+}
+
+/* Crisp A4 print / Download PDF output for lecture notes */
+@media print {
+  @page {
+    size: A4;
+    margin: 16mm 14mm;
+  }
+
+  html, body {
+    background: #ffffff !important;
+    color: #000000 !important;
+  }
+
+  .no-print {
+    display: none !important;
+  }
+
+  .print-sheet {
+    box-shadow: none !important;
+    border: none !important;
+    padding: 0 !important;
+    margin: 0 !important;
+    max-width: 100% !important;
+    width: 100% !important;
+    background: #ffffff !important;
+  }
+
+  .print-watermark {
+    display: block !important;
+    position: fixed;
+    top: 46%;
+    left: 50%;
+    transform: translate(-50%, -50%) rotate(-32deg);
+    font-size: 56px;
+    font-weight: 800;
+    color: rgba(220, 13, 24, 0.09);
+    white-space: nowrap;
+    pointer-events: none;
+    z-index: 9999;
+  }
+
+  .print-only {
+    display: block !important;
+  }
+}

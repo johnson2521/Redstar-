@@ -1,0 +1,540 @@
+import { Router } from 'express';
+import { readAudioBuffer, saveBase64Audio, resolveSafeAudioPath } from './audio.ts';
+import { hashPassword, requireAuth, signToken, verifyPassword, type AuthRequest } from './auth.ts';
+import { PLANS, type PlanId } from './config.ts';
+import {
+  createRecording,
+  createUser,
+  deleteRecording,
+  findRecordingById,
+  findTranscriptById,
+  findTranscriptByRecording,
+  findUserByEmail,
+  findUserById,
+  getOrCreateDemoUser,
+  getStorageMode,
+  listRecordingsByUser,
+  listTranscriptsByUser,
+  seedSampleLecturesForUser,
+  toPublicUser,
+  updateRecording,
+  updateTranscriptContent,
+  updateUser,
+  upsertTranscript,
+} from './db.ts';
+import { transcribeAudioBuffer } from './transcribe.ts';
+
+export const apiRouter = Router();
+
+function isValidEmail(email: string): boolean {
+  return /^[^\s@]+@[^\s@]+\.[^\s@]+$/.test(email.trim());
+}
+
+// Health check for Render Web Service
+apiRouter.get('/health', (_req, res) => {
+  res.json({ ok: true, service: 'redstar-api', storage: getStorageMode() });
+});
+
+// -------- AUTH --------
+
+apiRouter.post('/auth/register', async (req, res) => {
+  try {
+    const name = typeof req.body?.name === 'string' ? req.body.name.trim() : '';
+    const email = typeof req.body?.email === 'string' ? req.body.email.trim().toLowerCase() : '';
+    const password = typeof req.body?.password === 'string' ? req.body.password : '';
+    const rawPlan = typeof req.body?.plan === 'string' ? req.body.plan : 'free';
+    const plan: PlanId = rawPlan in PLANS ? (rawPlan as PlanId) : 'free';
+
+    if (!name || name.length < 2) {
+      res.status(400).json({ error: 'Please enter your full name.' });
+      return;
+    }
+    if (!isValidEmail(email)) {
+      res.status(400).json({ error: 'Please enter a valid email address.' });
+      return;
+    }
+    if (password.length < 8) {
+      res.status(400).json({ error: 'Password must be at least 8 characters.' });
+      return;
+    }
+
+    const existing = await findUserByEmail(email);
+    if (existing) {
+      res.status(409).json({ error: 'An account with this email already exists.' });
+      return;
+    }
+
+    const user = await createUser({
+      name,
+      email,
+      passwordHash: hashPassword(password),
+      plan,
+    });
+
+    const token = signToken(user.id, user.email);
+    res.status(201).json({ token, user: toPublicUser(user) });
+  } catch (err) {
+    console.error('Register error:', err);
+    res.status(500).json({ error: 'Unable to create account right now.' });
+  }
+});
+
+apiRouter.post('/auth/login', async (req, res) => {
+  try {
+    const email = typeof req.body?.email === 'string' ? req.body.email.trim().toLowerCase() : '';
+    const password = typeof req.body?.password === 'string' ? req.body.password : '';
+
+    if (!isValidEmail(email) || !password) {
+      res.status(400).json({ error: 'Email and password are required.' });
+      return;
+    }
+
+    const user = await findUserByEmail(email);
+    if (!user || !verifyPassword(password, user.passwordHash)) {
+      res.status(401).json({ error: 'Invalid email or password.' });
+      return;
+    }
+
+    const token = signToken(user.id, user.email);
+    res.json({ token, user: toPublicUser(user) });
+  } catch (err) {
+    console.error('Login error:', err);
+    res.status(500).json({ error: 'Unable to sign in right now.' });
+  }
+});
+
+apiRouter.post('/auth/demo', async (_req, res) => {
+  try {
+    const user = await getOrCreateDemoUser();
+    const token = signToken(user.id, user.email);
+    res.json({ token, user: toPublicUser(user) });
+  } catch (err) {
+    console.error('Demo login error:', err);
+    res.status(500).json({ error: 'Unable to start demo workspace.' });
+  }
+});
+
+apiRouter.get('/auth/me', requireAuth, async (req: AuthRequest, res) => {
+  try {
+    const user = await findUserById(req.userId!);
+    if (!user) {
+      res.status(404).json({ error: 'Account not found.' });
+      return;
+    }
+    res.json({ user: toPublicUser(user) });
+  } catch (err) {
+    console.error('Me error:', err);
+    res.status(500).json({ error: 'Unable to load profile.' });
+  }
+});
+
+// -------- ACCOUNT & SUBSCRIPTION --------
+
+apiRouter.patch('/account', requireAuth, async (req: AuthRequest, res) => {
+  try {
+    const user = await findUserById(req.userId!);
+    if (!user) {
+      res.status(404).json({ error: 'Account not found.' });
+      return;
+    }
+
+    const updates: Parameters<typeof updateUser>[1] = {};
+
+    if (typeof req.body?.name === 'string') {
+      const name = req.body.name.trim();
+      if (name.length < 2 || name.length > 80) {
+        res.status(400).json({ error: 'Name must be between 2 and 80 characters.' });
+        return;
+      }
+      updates.name = name;
+    }
+
+    if (typeof req.body?.email === 'string' && !user.isDemo) {
+      const email = req.body.email.trim().toLowerCase();
+      if (!isValidEmail(email)) {
+        res.status(400).json({ error: 'Please provide a valid email address.' });
+        return;
+      }
+      if (email !== user.email.toLowerCase()) {
+        const dup = await findUserByEmail(email);
+        if (dup) {
+          res.status(409).json({ error: 'That email is already in use.' });
+          return;
+        }
+        updates.email = email;
+      }
+    }
+
+    if (typeof req.body?.averageGrade === 'string') {
+      const allowedGrades = ['A+', 'A', 'A-', 'B+', 'B', 'B-', 'C+', 'C'];
+      if (allowedGrades.includes(req.body.averageGrade)) {
+        updates.averageGrade = req.body.averageGrade;
+      }
+    }
+
+    if (typeof req.body?.newPassword === 'string' && req.body.newPassword.length > 0 && !user.isDemo) {
+      if (req.body.newPassword.length < 8) {
+        res.status(400).json({ error: 'New password must be at least 8 characters.' });
+        return;
+      }
+      if (
+        typeof req.body?.currentPassword !== 'string' ||
+        !verifyPassword(req.body.currentPassword, user.passwordHash)
+      ) {
+        res.status(400).json({ error: 'Current password is incorrect.' });
+        return;
+      }
+      updates.passwordHash = hashPassword(req.body.newPassword);
+    }
+
+    const updated = await updateUser(user.id, updates);
+    if (!updated) {
+      res.status(404).json({ error: 'Account not found.' });
+      return;
+    }
+    res.json({ user: toPublicUser(updated) });
+  } catch (err) {
+    console.error('Update account error:', err);
+    res.status(500).json({ error: 'Unable to update account settings.' });
+  }
+});
+
+apiRouter.patch('/subscription', requireAuth, async (req: AuthRequest, res) => {
+  try {
+    const rawPlan = typeof req.body?.plan === 'string' ? req.body.plan : '';
+    if (!(rawPlan in PLANS)) {
+      res.status(400).json({ error: 'Invalid subscription plan.' });
+      return;
+    }
+    const updated = await updateUser(req.userId!, { plan: rawPlan as PlanId });
+    if (!updated) {
+      res.status(404).json({ error: 'Account not found.' });
+      return;
+    }
+    res.json({ user: toPublicUser(updated), plan: PLANS[rawPlan as PlanId] });
+  } catch (err) {
+    console.error('Subscription update error:', err);
+    res.status(500).json({ error: 'Unable to update subscription plan.' });
+  }
+});
+
+apiRouter.post('/account/seed-samples', requireAuth, async (req: AuthRequest, res) => {
+  try {
+    await seedSampleLecturesForUser(req.userId!);
+    res.json({ ok: true });
+  } catch (err) {
+    console.error('Seed samples error:', err);
+    res.status(500).json({ error: 'Unable to load sample lectures.' });
+  }
+});
+
+// -------- DASHBOARD --------
+
+apiRouter.get('/dashboard', requireAuth, async (req: AuthRequest, res) => {
+  try {
+    const user = await findUserById(req.userId!);
+    if (!user) {
+      res.status(404).json({ error: 'Account not found.' });
+      return;
+    }
+    const [recordings, transcripts] = await Promise.all([
+      listRecordingsByUser(user.id),
+      listTranscriptsByUser(user.id),
+    ]);
+
+    const totalRecordings = recordings.length;
+    const totalTranscripts = transcripts.length;
+    const totalDurationSeconds = recordings.reduce((sum, r) => sum + r.durationSeconds, 0);
+    const studyProgress =
+      totalRecordings === 0
+        ? 0
+        : Math.round(
+            recordings.reduce((sum, r) => sum + (typeof r.progress === 'number' ? r.progress : r.studied ? 100 : 0), 0) /
+              totalRecordings,
+          );
+
+    const planCfg = PLANS[user.plan] || PLANS.free;
+    const transcriptMap = new Map(transcripts.map((t) => [t.recordingId, t]));
+
+    res.json({
+      stats: {
+        recordings: totalRecordings,
+        transcripts: totalTranscripts,
+        studyProgress,
+        averageGrade: user.averageGrade,
+        totalDurationSeconds,
+        maxHours: planCfg.maxHours,
+        plan: user.plan,
+      },
+      recentRecordings: recordings.slice(0, 5).map((r) => ({
+        ...r,
+        hasTranscript: transcriptMap.has(r.id),
+        transcriptId: transcriptMap.get(r.id)?.id ?? null,
+      })),
+    });
+  } catch (err) {
+    console.error('Dashboard error:', err);
+    res.status(500).json({ error: 'Unable to load dashboard.' });
+  }
+});
+
+// -------- RECORDINGS --------
+
+apiRouter.get('/recordings', requireAuth, async (req: AuthRequest, res) => {
+  try {
+    const [recordings, transcripts] = await Promise.all([
+      listRecordingsByUser(req.userId!),
+      listTranscriptsByUser(req.userId!),
+    ]);
+    const transcriptMap = new Map(transcripts.map((t) => [t.recordingId, t]));
+    res.json({
+      recordings: recordings.map((r) => ({
+        ...r,
+        hasTranscript: transcriptMap.has(r.id),
+        transcriptId: transcriptMap.get(r.id)?.id ?? null,
+      })),
+    });
+  } catch (err) {
+    console.error('List recordings error:', err);
+    res.status(500).json({ error: 'Unable to load recordings.' });
+  }
+});
+
+apiRouter.post('/recordings', requireAuth, async (req: AuthRequest, res) => {
+  try {
+    const user = await findUserById(req.userId!);
+    if (!user) {
+      res.status(404).json({ error: 'Account not found.' });
+      return;
+    }
+
+    const title = typeof req.body?.title === 'string' ? req.body.title.trim() : '';
+    const course = typeof req.body?.course === 'string' ? req.body.course.trim() : 'General';
+    const durationSeconds = Number(req.body?.durationSeconds || 0);
+    const audioBase64 = typeof req.body?.audioBase64 === 'string' ? req.body.audioBase64 : '';
+    const mimeTypeRaw = typeof req.body?.mimeType === 'string' ? req.body.mimeType : 'audio/webm';
+
+    if (!title || title.length > 140) {
+      res.status(400).json({ error: 'Please provide a lecture title (under 140 characters).' });
+      return;
+    }
+    if (!audioBase64) {
+      res.status(400).json({ error: 'Audio data is required.' });
+      return;
+    }
+
+    // Enforce plan recording-hours limit
+    const planCfg = PLANS[user.plan] || PLANS.free;
+    if (planCfg.maxHours !== null) {
+      const existing = await listRecordingsByUser(user.id);
+      const usedSeconds = existing.reduce((sum, r) => sum + r.durationSeconds, 0);
+      const limitSeconds = planCfg.maxHours * 3600;
+      if (usedSeconds + Math.max(1, durationSeconds) > limitSeconds) {
+        res.status(403).json({
+          error: `You have reached your ${planCfg.name} limit of ${planCfg.maxHours} hours. Upgrade your plan in Settings to record more.`,
+        });
+        return;
+      }
+    }
+
+    const saved = saveBase64Audio(audioBase64, mimeTypeRaw);
+    const rec = await createRecording({
+      userId: user.id,
+      title,
+      course: course || 'General',
+      durationSeconds: Math.max(1, Number.isFinite(durationSeconds) ? durationSeconds : 60),
+      fileName: saved.fileName,
+      mimeType: saved.mimeType,
+      fileSizeBytes: saved.sizeBytes,
+      status: 'pending',
+      studied: false,
+      progress: 50,
+    });
+
+    res.status(201).json({ recording: { ...rec, hasTranscript: false, transcriptId: null } });
+  } catch (err) {
+    console.error('Create recording error:', err);
+    const msg = err instanceof Error ? err.message : 'Unable to save recording.';
+    res.status(400).json({ error: msg });
+  }
+});
+
+apiRouter.patch('/recordings/:id', requireAuth, async (req: AuthRequest, res) => {
+  try {
+    const id = req.params.id!;
+    const updates: Parameters<typeof updateRecording>[2] = {};
+    if (typeof req.body?.title === 'string') {
+      const title = req.body.title.trim();
+      if (!title || title.length > 140) {
+        res.status(400).json({ error: 'Title must be between 1 and 140 characters.' });
+        return;
+      }
+      updates.title = title;
+    }
+    if (typeof req.body?.course === 'string') {
+      updates.course = req.body.course.trim() || 'General';
+    }
+    if (typeof req.body?.studied === 'boolean') {
+      updates.studied = req.body.studied;
+      updates.progress = req.body.studied ? 100 : 50;
+    }
+
+    const updated = await updateRecording(id, req.userId!, updates);
+    if (!updated) {
+      res.status(404).json({ error: 'Recording not found.' });
+      return;
+    }
+    const tr = await findTranscriptByRecording(id, req.userId!);
+    res.json({ recording: { ...updated, hasTranscript: Boolean(tr), transcriptId: tr?.id ?? null } });
+  } catch (err) {
+    console.error('Update recording error:', err);
+    res.status(500).json({ error: 'Unable to update recording.' });
+  }
+});
+
+apiRouter.delete('/recordings/:id', requireAuth, async (req: AuthRequest, res) => {
+  try {
+    const deleted = await deleteRecording(req.params.id!, req.userId!);
+    if (!deleted) {
+      res.status(404).json({ error: 'Recording not found.' });
+      return;
+    }
+    res.json({ ok: true });
+  } catch (err) {
+    console.error('Delete recording error:', err);
+    res.status(500).json({ error: 'Unable to delete recording.' });
+  }
+});
+
+apiRouter.get('/recordings/:id/audio', requireAuth, async (req: AuthRequest, res) => {
+  try {
+    const rec = await findRecordingById(req.params.id!, req.userId!);
+    if (!rec || !rec.fileName) {
+      res.status(404).json({ error: 'Audio file not found.' });
+      return;
+    }
+    const safePath = resolveSafeAudioPath(rec.fileName);
+    const mimeType = rec.mimeType || 'audio/wav';
+    const downloadName = `${rec.title.replace(/[^a-zA-Z0-9._-]+/g, '_')}${rec.fileName.slice(rec.fileName.lastIndexOf('.'))}`;
+
+    res.setHeader('Content-Type', mimeType);
+    res.setHeader('X-Content-Type-Options', 'nosniff');
+    if (req.query.download === '1') {
+      res.setHeader('Content-Disposition', `attachment; filename="${downloadName}"`);
+    }
+    res.sendFile(safePath);
+  } catch (err) {
+    console.error('Audio stream error:', err);
+    res.status(500).json({ error: 'Unable to stream audio.' });
+  }
+});
+
+apiRouter.post('/recordings/:id/transcribe', requireAuth, async (req: AuthRequest, res) => {
+  const id = req.params.id!;
+  try {
+    const rec = await findRecordingById(id, req.userId!);
+    if (!rec || !rec.fileName) {
+      res.status(404).json({ error: 'Recording audio not found.' });
+      return;
+    }
+
+    const buffer = readAudioBuffer(rec.fileName);
+    if (!buffer) {
+      res.status(404).json({ error: 'Stored audio file is missing.' });
+      return;
+    }
+
+    await updateRecording(id, req.userId!, { status: 'processing' });
+
+    const result = await transcribeAudioBuffer(buffer, rec.mimeType || 'audio/wav', rec.title);
+    const transcript = await upsertTranscript({
+      recordingId: rec.id,
+      userId: req.userId!,
+      content: result.content,
+      summary: result.summary,
+    });
+    const updatedRec = await updateRecording(id, req.userId!, {
+      status: 'transcribed',
+      progress: Math.max(rec.progress, 90),
+    });
+
+    res.json({
+      recording: updatedRec ? { ...updatedRec, hasTranscript: true, transcriptId: transcript.id } : null,
+      transcript,
+    });
+  } catch (err) {
+    console.error('Transcribe error:', err);
+    await updateRecording(id, req.userId!, { status: 'failed' }).catch(() => {});
+    const message = err instanceof Error ? err.message : 'Transcription failed.';
+    res.status(500).json({ error: message });
+  }
+});
+
+// -------- TRANSCRIPTS --------
+
+apiRouter.get('/transcripts', requireAuth, async (req: AuthRequest, res) => {
+  try {
+    const [transcripts, recordings] = await Promise.all([
+      listTranscriptsByUser(req.userId!),
+      listRecordingsByUser(req.userId!),
+    ]);
+    const recMap = new Map(recordings.map((r) => [r.id, r]));
+
+    res.json({
+      transcripts: transcripts.map((t) => {
+        const rec = recMap.get(t.recordingId);
+        return {
+          ...t,
+          recordingTitle: rec?.title ?? 'Untitled Lecture',
+          course: rec?.course ?? 'General',
+          recordedDate: rec?.recordedDate ?? '',
+          durationSeconds: rec?.durationSeconds ?? 0,
+          studied: rec?.studied ?? false,
+        };
+      }),
+    });
+  } catch (err) {
+    console.error('List transcripts error:', err);
+    res.status(500).json({ error: 'Unable to load transcripts.' });
+  }
+});
+
+apiRouter.patch('/transcripts/:id', requireAuth, async (req: AuthRequest, res) => {
+  try {
+    const content = typeof req.body?.content === 'string' ? req.body.content : '';
+    if (!content.trim()) {
+      res.status(400).json({ error: 'Transcript content cannot be empty.' });
+      return;
+    }
+    const updated = await updateTranscriptContent(req.params.id!, req.userId!, content);
+    if (!updated) {
+      res.status(404).json({ error: 'Transcript not found.' });
+      return;
+    }
+    res.json({ transcript: updated });
+  } catch (err) {
+    console.error('Update transcript error:', err);
+    res.status(500).json({ error: 'Unable to save transcript.' });
+  }
+});
+
+apiRouter.get('/transcripts/:id/download', requireAuth, async (req: AuthRequest, res) => {
+  try {
+    const tr = await findTranscriptById(req.params.id!, req.userId!);
+    if (!tr) {
+      res.status(404).json({ error: 'Transcript not found.' });
+      return;
+    }
+    const rec = await findRecordingById(tr.recordingId, req.userId!);
+    const title = rec?.title ?? 'Redstar Transcript';
+    const fileName = `${title.replace(/[^a-zA-Z0-9._-]+/g, '_')}_transcript.txt`;
+    const body = `${title}\nCourse: ${rec?.course ?? 'General'}\nDate: ${rec?.recordedDate ?? ''}\n\n${tr.content}\n`;
+
+    res.setHeader('Content-Type', 'text/plain; charset=utf-8');
+    res.setHeader('Content-Disposition', `attachment; filename="${fileName}"`);
+    res.send(body);
+  } catch (err) {
+    console.error('Download transcript error:', err);
+    res.status(500).json({ error: 'Unable to download transcript.' });
+  }
+});
