@@ -10,7 +10,9 @@ export type AppRoute =
 export type SubscriptionTier = 'Free' | 'Student' | 'Pay-as-you-go';
 
 export interface StudentProfile {
+  id?: string;
   fullName: string;
+  username: string;
   email: string;
   school: string;
   department: string;

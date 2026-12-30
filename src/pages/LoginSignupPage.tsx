@@ -1,14 +1,14 @@
 import { useState } from 'react';
-import { GraduationCap, Layers, Loader2, Lock, Mail, School, User } from 'lucide-react';
+import { AtSign, GraduationCap, Layers, Loader2, Lock, Mail, School, User } from 'lucide-react';
 import { RedstarMark } from '../components/Brand';
 import { AuthWaveBackground } from '../components/WaveBackgrounds';
-import { DEFAULT_STUDENT_PROFILE } from '../lib/mockNotes';
 import type { StudentProfile, SubscriptionTier } from '../lib/redstarTypes';
 
 interface LoginSignupPageProps {
   initialMode?: 'signup' | 'login';
   selectedPlan: SubscriptionTier;
-  onAuthenticated: (profile: StudentProfile, authToken?: string) => void;
+  notice?: string | null;
+  onAuthenticated: (profile: StudentProfile, authToken: string) => void;
   onBackHome: () => void;
 }
 
@@ -27,72 +27,132 @@ function planIdToTier(plan?: string): SubscriptionTier {
 export function LoginSignupPage({
   initialMode = 'signup',
   selectedPlan,
+  notice,
   onAuthenticated,
   onBackHome,
 }: LoginSignupPageProps) {
   const [mode, setMode] = useState<'signup' | 'login'>(initialMode);
   const [fullName, setFullName] = useState('');
+  const [username, setUsername] = useState('');
   const [email, setEmail] = useState('');
+  const [identifier, setIdentifier] = useState('');
   const [password, setPassword] = useState('');
   const [school, setSchool] = useState('');
   const [department, setDepartment] = useState('');
   const [level, setLevel] = useState('200 Level');
   const [submitting, setSubmitting] = useState(false);
-  const [demoLoading, setDemoLoading] = useState(false);
   const [error, setError] = useState<string | null>(null);
 
   const handleSubmit = async (e: React.FormEvent) => {
     e.preventDefault();
     setError(null);
 
-    const cleanEmail = email.trim().toLowerCase();
-    if (!cleanEmail || !cleanEmail.includes('@')) {
-      setError('Please enter a valid email address.');
-      return;
-    }
     if (mode === 'signup') {
-      if (fullName.trim().length < 2) {
+      const cleanName = fullName.trim();
+      const cleanUsername = username.trim().toLowerCase();
+      const cleanEmail = email.trim().toLowerCase();
+
+      if (cleanName.length < 2) {
         setError('Please enter your full name.');
+        return;
+      }
+      if (!/^[a-zA-Z0-9._-]{3,30}$/.test(cleanUsername)) {
+        setError('Username must be 3–30 characters using letters, numbers, dots, underscores, or hyphens.');
+        return;
+      }
+      if (!cleanEmail || !/^[^\s@]+@[^\s@]+\.[^\s@]+$/.test(cleanEmail)) {
+        setError('Please enter a valid email address.');
         return;
       }
       if (password.length < 8) {
         setError('Password must be at least 8 characters.');
         return;
       }
-    } else if (!password) {
+
+      setSubmitting(true);
+      try {
+        const resp = await fetch('/api/auth/register', {
+          method: 'POST',
+          headers: { 'Content-Type': 'application/json' },
+          body: JSON.stringify({
+            name: cleanName,
+            username: cleanUsername,
+            email: cleanEmail,
+            password,
+            school: school.trim(),
+            department: department.trim(),
+            level: level.trim() || '200 Level',
+            plan: tierToPlanId(selectedPlan),
+          }),
+        });
+
+        const data = (await resp.json().catch(() => ({}))) as {
+          token?: string;
+          user?: {
+            id?: string;
+            name?: string;
+            username?: string;
+            email?: string;
+            school?: string;
+            department?: string;
+            level?: string;
+            plan?: string;
+          };
+          error?: string;
+        };
+
+        if (!resp.ok || !data.user || !data.token) {
+          throw new Error(data.error || 'Could not create your account right now. Please try again.');
+        }
+
+        onAuthenticated(
+          {
+            id: data.user.id,
+            fullName: data.user.name || cleanName,
+            username: data.user.username || cleanUsername,
+            email: data.user.email || cleanEmail,
+            school: data.user.school || school.trim(),
+            department: data.user.department || department.trim(),
+            level: data.user.level || level.trim() || '200 Level',
+            plan: planIdToTier(data.user.plan),
+          },
+          data.token,
+        );
+      } catch (err) {
+        setError(err instanceof Error ? err.message : 'Unable to connect to the server.');
+      } finally {
+        setSubmitting(false);
+      }
+      return;
+    }
+
+    const cleanIdentifier = identifier.trim().toLowerCase();
+    if (!cleanIdentifier) {
+      setError('Please enter your email or username.');
+      return;
+    }
+    if (!password) {
       setError('Please enter your password.');
       return;
     }
 
     setSubmitting(true);
     try {
-      const endpoint = mode === 'signup' ? '/api/auth/register' : '/api/auth/login';
-      const payload =
-        mode === 'signup'
-          ? {
-              name: fullName.trim(),
-              email: cleanEmail,
-              password,
-              school: school.trim() || 'University of Lagos',
-              department: department.trim() || 'Computer Science',
-              level: level.trim() || '200 Level',
-              plan: tierToPlanId(selectedPlan),
-            }
-          : {
-              email: cleanEmail,
-              password,
-            };
-
-      const resp = await fetch(endpoint, {
+      const resp = await fetch('/api/auth/login', {
         method: 'POST',
         headers: { 'Content-Type': 'application/json' },
-        body: JSON.stringify(payload),
+        body: JSON.stringify({
+          identifier: cleanIdentifier,
+          password,
+        }),
       });
 
       const data = (await resp.json().catch(() => ({}))) as {
         token?: string;
         user?: {
+          id?: string;
           name?: string;
+          username?: string;
           email?: string;
           school?: string;
           department?: string;
@@ -102,17 +162,19 @@ export function LoginSignupPage({
         error?: string;
       };
 
-      if (!resp.ok || !data.user) {
-        throw new Error(data.error || 'Could not sign in right now. Please try again.');
+      if (!resp.ok || !data.user || !data.token) {
+        throw new Error(data.error || 'Invalid email/username or password.');
       }
 
       onAuthenticated(
         {
-          fullName: data.user.name || fullName.trim() || 'Student',
-          email: data.user.email || cleanEmail,
-          school: data.user.school || school.trim() || DEFAULT_STUDENT_PROFILE.school,
-          department: data.user.department || department.trim() || DEFAULT_STUDENT_PROFILE.department,
-          level: data.user.level || level.trim() || DEFAULT_STUDENT_PROFILE.level,
+          id: data.user.id,
+          fullName: data.user.name || 'Student',
+          username: data.user.username || '',
+          email: data.user.email || '',
+          school: data.user.school || '',
+          department: data.user.department || '',
+          level: data.user.level || '',
           plan: planIdToTier(data.user.plan),
         },
         data.token,
@@ -121,44 +183,6 @@ export function LoginSignupPage({
       setError(err instanceof Error ? err.message : 'Unable to connect to the server.');
     } finally {
       setSubmitting(false);
-    }
-  };
-
-  const handleDemoLogin = async () => {
-    setError(null);
-    setDemoLoading(true);
-    try {
-      const resp = await fetch('/api/auth/demo', { method: 'POST' });
-      const data = (await resp.json().catch(() => ({}))) as {
-        token?: string;
-        user?: {
-          name?: string;
-          email?: string;
-          school?: string;
-          department?: string;
-          level?: string;
-          plan?: string;
-        };
-        error?: string;
-      };
-      if (!resp.ok || !data.user) {
-        throw new Error(data.error || 'Could not open demo account.');
-      }
-      onAuthenticated(
-        {
-          fullName: data.user.name || DEFAULT_STUDENT_PROFILE.fullName,
-          email: data.user.email || DEFAULT_STUDENT_PROFILE.email,
-          school: data.user.school || DEFAULT_STUDENT_PROFILE.school,
-          department: data.user.department || DEFAULT_STUDENT_PROFILE.department,
-          level: data.user.level || DEFAULT_STUDENT_PROFILE.level,
-          plan: selectedPlan,
-        },
-        data.token,
-      );
-    } catch (err) {
-      setError(err instanceof Error ? err.message : 'Unable to connect to the server.');
-    } finally {
-      setDemoLoading(false);
     }
   };
 
@@ -181,8 +205,8 @@ export function LoginSignupPage({
           </h1>
           <p className="text-[14px] text-[#52525B] mt-1">
             {mode === 'signup'
-              ? `Turn lecture dictation into clean PDF notes · ${selectedPlan} plan`
-              : 'Sign in to access your course folders and saved notes'}
+              ? `Register independently to turn lectures into clean PDF notes · ${selectedPlan} plan`
+              : 'Sign in with your registered email or username'}
           </p>
         </div>
 
@@ -214,6 +238,12 @@ export function LoginSignupPage({
           </button>
         </div>
 
+        {notice && !error && (
+          <div className="mb-4 px-4 py-3 rounded-xl bg-neutral-100 border border-neutral-200 text-sm text-[#18181B]">
+            {notice}
+          </div>
+        )}
+
         {error && (
           <div
             role="alert"
@@ -224,32 +254,61 @@ export function LoginSignupPage({
         )}
 
         <form onSubmit={handleSubmit} className="space-y-3.5">
-          {mode === 'signup' && (
+          {mode === 'signup' ? (
+            <>
+              <div className="relative">
+                <User className="w-4 h-4 text-neutral-400 absolute left-3.5 top-1/2 -translate-y-1/2" />
+                <input
+                  type="text"
+                  required
+                  value={fullName}
+                  onChange={(e) => setFullName(e.target.value)}
+                  placeholder="Full Name"
+                  autoComplete="name"
+                  className="w-full pl-10 pr-4 py-3 rounded-xl bg-[#FAFAFB] border border-neutral-200 text-sm text-[#111113] focus:outline-none focus:ring-2 focus:ring-[#E10D19]/25 focus:border-[#E10D19]"
+                />
+              </div>
+
+              <div className="relative">
+                <AtSign className="w-4 h-4 text-neutral-400 absolute left-3.5 top-1/2 -translate-y-1/2" />
+                <input
+                  type="text"
+                  required
+                  value={username}
+                  onChange={(e) => setUsername(e.target.value)}
+                  placeholder="Username (e.g. daniel.okafor)"
+                  autoComplete="username"
+                  className="w-full pl-10 pr-4 py-3 rounded-xl bg-[#FAFAFB] border border-neutral-200 text-sm text-[#111113] focus:outline-none focus:ring-2 focus:ring-[#E10D19]/25 focus:border-[#E10D19]"
+                />
+              </div>
+
+              <div className="relative">
+                <Mail className="w-4 h-4 text-neutral-400 absolute left-3.5 top-1/2 -translate-y-1/2" />
+                <input
+                  type="email"
+                  required
+                  value={email}
+                  onChange={(e) => setEmail(e.target.value)}
+                  placeholder="Email Address"
+                  autoComplete="email"
+                  className="w-full pl-10 pr-4 py-3 rounded-xl bg-[#FAFAFB] border border-neutral-200 text-sm text-[#111113] focus:outline-none focus:ring-2 focus:ring-[#E10D19]/25 focus:border-[#E10D19]"
+                />
+              </div>
+            </>
+          ) : (
             <div className="relative">
               <User className="w-4 h-4 text-neutral-400 absolute left-3.5 top-1/2 -translate-y-1/2" />
               <input
                 type="text"
                 required
-                value={fullName}
-                onChange={(e) => setFullName(e.target.value)}
-                placeholder="Full Name"
+                value={identifier}
+                onChange={(e) => setIdentifier(e.target.value)}
+                placeholder="Email or Username"
+                autoComplete="username"
                 className="w-full pl-10 pr-4 py-3 rounded-xl bg-[#FAFAFB] border border-neutral-200 text-sm text-[#111113] focus:outline-none focus:ring-2 focus:ring-[#E10D19]/25 focus:border-[#E10D19]"
               />
             </div>
           )}
-
-          <div className="relative">
-            <Mail className="w-4 h-4 text-neutral-400 absolute left-3.5 top-1/2 -translate-y-1/2" />
-            <input
-              type="email"
-              required
-              value={email}
-              onChange={(e) => setEmail(e.target.value)}
-              placeholder="Email"
-              autoComplete="email"
-              className="w-full pl-10 pr-4 py-3 rounded-xl bg-[#FAFAFB] border border-neutral-200 text-sm text-[#111113] focus:outline-none focus:ring-2 focus:ring-[#E10D19]/25 focus:border-[#E10D19]"
-            />
-          </div>
 
           <div className="relative">
             <Lock className="w-4 h-4 text-neutral-400 absolute left-3.5 top-1/2 -translate-y-1/2" />
@@ -308,25 +367,13 @@ export function LoginSignupPage({
 
           <button
             type="submit"
-            disabled={submitting || demoLoading}
+            disabled={submitting}
             className="cursor-pointer w-full py-3.5 rounded-full bg-[#E10D19] hover:bg-[#C30B16] disabled:opacity-60 text-white font-bold text-[15px] inline-flex items-center justify-center gap-2 transition-colors shadow-[0_10px_22px_rgba(225,13,25,0.24)] mt-2"
           >
             {submitting && <Loader2 className="w-4 h-4 animate-spin" />}
             {mode === 'signup' ? 'Create Free Account' : 'Sign In'}
           </button>
         </form>
-
-        <div className="mt-6 pt-5 border-t border-neutral-100">
-          <button
-            type="button"
-            disabled={submitting || demoLoading}
-            onClick={handleDemoLogin}
-            className="cursor-pointer w-full py-2.5 rounded-full border border-neutral-300 hover:border-[#111113] disabled:opacity-60 text-[14px] font-semibold text-[#18181B] inline-flex items-center justify-center gap-2 transition-colors"
-          >
-            {demoLoading && <Loader2 className="w-4 h-4 animate-spin" />}
-            Continue as Daniel (Demo)
-          </button>
-        </div>
       </div>
     </div>
   );

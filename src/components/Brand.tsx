@@ -1,6 +1,5 @@
 import { useState } from 'react';
-import { Menu, X } from 'lucide-react';
-import { Megaphone } from 'lucide-react';
+import { LogOut, Megaphone, Menu, X } from 'lucide-react';
 import { useBranding } from '../lib/BrandingContext';
 import type { AppRoute } from '../lib/redstarTypes';
 import { PWAInstallButton } from './PWAInstallButton';
@@ -98,6 +97,7 @@ interface BrandHeaderProps {
   isSignedIn: boolean;
   onNavigate: (route: AppRoute, sectionId?: string) => void;
   onStartFree: () => void;
+  onLogout?: () => void;
 }
 
 export function BrandHeader({
@@ -105,6 +105,7 @@ export function BrandHeader({
   isSignedIn,
   onNavigate,
   onStartFree,
+  onLogout,
 }: BrandHeaderProps) {
   const [open, setOpen] = useState(false);
 
@@ -174,13 +175,25 @@ export function BrandHeader({
         <div className="hidden md:flex items-center gap-2.5 shrink-0">
           <PWAInstallButton variant="header" />
           {isSignedIn ? (
-            <button
-              type="button"
-              onClick={() => go('record')}
-              className="cursor-pointer px-5 py-2.5 rounded-full bg-[#E10D19] hover:bg-[#C30B16] text-white text-[14px] font-bold transition-colors whitespace-nowrap shadow-[0_6px_16px_rgba(225,13,25,0.22)]"
-            >
-              + Record Lecture
-            </button>
+            <>
+              <button
+                type="button"
+                onClick={() => go('record')}
+                className="cursor-pointer px-5 py-2.5 rounded-full bg-[#E10D19] hover:bg-[#C30B16] text-white text-[14px] font-bold transition-colors whitespace-nowrap shadow-[0_6px_16px_rgba(225,13,25,0.22)]"
+              >
+                + Record Lecture
+              </button>
+              {onLogout && (
+                <button
+                  type="button"
+                  onClick={onLogout}
+                  className="cursor-pointer px-4 py-2.5 rounded-full bg-white border border-neutral-200 hover:border-[#0E0E10] text-[#0E0E10] text-[14px] font-semibold inline-flex items-center gap-1.5 transition-colors whitespace-nowrap"
+                >
+                  <LogOut className="w-4 h-4" />
+                  Logout
+                </button>
+              )}
+            </>
           ) : (
             <button
               type="button"
@@ -240,6 +253,19 @@ export function BrandHeader({
             >
               {isSignedIn ? '+ Record Lecture' : 'Start Free'}
             </button>
+            {isSignedIn && onLogout && (
+              <button
+                type="button"
+                onClick={() => {
+                  setOpen(false);
+                  onLogout();
+                }}
+                className="w-full py-2.5 rounded-full border border-neutral-300 text-[#0E0E10] font-semibold text-sm inline-flex items-center justify-center gap-1.5"
+              >
+                <LogOut className="w-4 h-4" />
+                Logout
+              </button>
+            )}
             <PWAInstallButton variant="mobile-menu" />
           </div>
         </div>

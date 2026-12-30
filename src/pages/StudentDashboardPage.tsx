@@ -24,7 +24,7 @@ export function StudentDashboardPage({
 }: StudentDashboardPageProps) {
   const [activeFolder, setActiveFolder] = useState<string | null>(null);
 
-  const firstName = profile.fullName.trim().split(/\s+/)[0] || 'Daniel';
+  const firstName = profile.fullName.trim().split(/\s+/)[0] || 'Student';
   const totalMinutes = useMemo(
     () => notes.reduce((sum, n) => sum + (n.durationMinutes || 0), 0),
     [notes],
@@ -54,7 +54,14 @@ export function StudentDashboardPage({
               Welcome, {firstName}
             </h1>
             <p className="text-[14px] text-[#52525B] mt-1">
-              {profile.school} · {profile.department} · {profile.level}
+              {[
+                profile.username ? `@${profile.username}` : null,
+                profile.school || null,
+                profile.department || null,
+                profile.level || null,
+              ]
+                .filter(Boolean)
+                .join(' · ') || profile.email}
             </p>
           </div>
 
@@ -71,11 +78,10 @@ export function StudentDashboardPage({
             <button
               type="button"
               onClick={onLogout}
-              className="cursor-pointer p-3 rounded-full bg-white border border-neutral-200 hover:border-[#111113] text-[#27272A] transition-colors"
-              title="Log out"
-              aria-label="Log out"
+              className="cursor-pointer px-5 py-3 rounded-full bg-white border border-neutral-300 hover:border-[#0E0E10] text-[#0E0E10] font-bold text-[14px] inline-flex items-center gap-2 transition-colors whitespace-nowrap"
             >
               <LogOut className="w-4 h-4" />
+              Logout
             </button>
           </div>
         </div>

@@ -20,13 +20,11 @@ import {
   ShieldCheck,
   Trash2,
   UserCheck,
-  UserPlus,
   Users,
   X,
 } from 'lucide-react';
 import { RedstarMark } from '../components/Brand';
 import { useBranding, type SiteBranding } from '../lib/BrandingContext';
-import type { LectureNote } from '../lib/redstarTypes';
 
 type AdminPlanId = 'free' | 'student' | 'payg' | 'pro';
 type AdminUserStatus = 'active' | 'suspended';
@@ -40,6 +38,7 @@ interface AdminStatusResponse {
 interface AdminUserRow {
   id: string;
   name: string;
+  username: string;
   email: string;
   plan: AdminPlanId;
   averageGrade: string;
@@ -50,6 +49,7 @@ interface AdminUserRow {
   isDemo: boolean;
   recordingsCount: number;
   transcriptsCount: number;
+  notesCount: number;
   createdAt: string;
 }
 
@@ -76,6 +76,7 @@ interface AdminOverviewResponse {
     suspendedStudents: number;
     totalRecordings: number;
     totalTranscripts: number;
+    totalNotes: number;
     totalMinutesRecorded: number;
     planBreakdown: { free: number; student: number; payg: number; pro: number };
     storageMode: 'postgres' | 'local';
@@ -87,8 +88,6 @@ interface AdminOverviewResponse {
 }
 
 interface AdminPageProps {
-  localNotes: LectureNote[];
-  onOpenNote: (note: LectureNote) => void;
   onBackHome: () => void;
 }
 
@@ -120,7 +119,7 @@ const PLAN_LABELS: Record<AdminPlanId, string> = {
   pro: 'Pro',
 };
 
-export function AdminPage({ localNotes, onOpenNote, onBackHome }: AdminPageProps) {
+export function AdminPage({ onBackHome }: AdminPageProps) {
   const { branding, setBranding } = useBranding();
 
   // Keep admin token strictly in React memory (never persisted to localStorage/sessionStorage)
@@ -141,9 +140,7 @@ export function AdminPage({ localNotes, onOpenNote, onBackHome }: AdminPageProps
   const [loadingData, setLoadingData] = useState(false);
   const [actionMsg, setActionMsg] = useState<string | null>(null);
   const [dataError, setDataError] = useState<string | null>(null);
-  const [activeTab, setActiveTab] = useState<'students' | 'recordings' | 'branding' | 'notes'>(
-    'students',
-  );
+  const [activeTab, setActiveTab] = useState<'students' | 'recordings' | 'branding'>('students');
   const [searchQuery, setSearchQuery] = useState('');
   const [studentFilter, setStudentFilter] = useState<'all' | 'active' | 'suspended' | AdminPlanId>(
     'all',
@@ -151,10 +148,10 @@ export function AdminPage({ localNotes, onOpenNote, onBackHome }: AdminPageProps
   const [confirmDeleteId, setConfirmDeleteId] = useState<string | null>(null);
   const [updatingUserId, setUpdatingUserId] = useState<string | null>(null);
 
-  // Edit / Create Student modal state
+  // Edit Student modal state (creating normal student accounts from admin is disabled)
   const [editingUser, setEditingUser] = useState<AdminUserRow | null>(null);
-  const [creatingStudent, setCreatingStudent] = useState(false);
   const [modalName, setModalName] = useState('');
+  const [modalUsername, setModalUsername] = useState('');
   const [modalEmail, setModalEmail] = useState('');
   const [modalSchool, setModalSchool] = useState('');
   const [modalDepartment, setModalDepartment] = useState('');
@@ -231,9 +228,13 @@ export function AdminPage({ localNotes, onOpenNote, onBackHome }: AdminPageProps
   );
 
   useEffect(() => {
-    if (adminToken) {
-      loadOverview(adminToken);
-    }
+    if (!adminToken) return;
+    loadOverview(adminToken);
+    // Keep student count and newly registered accounts live automatically
+    const timer = window.setInterval(() => {
+      void loadOverview(adminToken);
+    }, 15_000);
+    return () => window.clearInterval(timer);
   }, [adminToken, loadOverview]);
 
   const showNotice = (msg: string) => {
@@ -290,19 +291,26 @@ export function AdminPage({ localNotes, onOpenNote, onBackHome }: AdminPageProps
     }
   };
 
-  const handleSignOut = () => {
+  const handleSignOut = async () => {
+    const token = adminToken;
     setAdminToken(null);
     setOverview(null);
     setPassword('');
     setConfirmPassword('');
     setAuthError(null);
     setConfirmDeleteId(null);
+    if (token) {
+      await fetch('/api/admin/logout', {
+        method: 'POST',
+        headers: { Authorization: `Bearer ${token}` },
+      }).catch(() => {});
+    }
   };
 
   const openEditModal = (u: AdminUserRow) => {
-    setCreatingStudent(false);
     setEditingUser(u);
     setModalName(u.name);
+    setModalUsername(u.username || '');
     setModalEmail(u.email);
     setModalSchool(u.school || '');
     setModalDepartment(u.department || '');
@@ -314,92 +322,61 @@ export function AdminPage({ localNotes, onOpenNote, onBackHome }: AdminPageProps
     setModalError(null);
   };
 
-  const openCreateModal = () => {
-    setEditingUser(null);
-    setCreatingStudent(true);
-    setModalName('');
-    setModalEmail('');
-    setModalSchool('University of Lagos');
-    setModalDepartment('Computer Science');
-    setModalLevel('200 Level');
-    setModalPlan('free');
-    setModalStatus('active');
-    setModalGrade('A+');
-    setModalPassword('');
-    setModalError(null);
-  };
-
   const closeStudentModal = () => {
     setEditingUser(null);
-    setCreatingStudent(false);
     setModalError(null);
     setModalPassword('');
   };
 
   const handleSaveStudentModal = async (e: React.FormEvent) => {
     e.preventDefault();
-    if (!adminToken) return;
+    if (!adminToken || !editingUser) return;
     setModalError(null);
 
     if (modalName.trim().length < 2) {
       setModalError('Student full name is required.');
       return;
     }
+    if (modalUsername.trim().length > 0 && !/^[a-zA-Z0-9._-]{3,30}$/.test(modalUsername.trim())) {
+      setModalError('Username must be 3–30 characters using letters, numbers, dots, underscores, or hyphens.');
+      return;
+    }
     if (!modalEmail.trim().includes('@')) {
       setModalError('Please enter a valid email address.');
       return;
     }
-    if (creatingStudent && modalPassword.length < 8) {
-      setModalError('Set a temporary password with at least 8 characters.');
-      return;
-    }
-    if (!creatingStudent && modalPassword.length > 0 && modalPassword.length < 8) {
+    if (modalPassword.length > 0 && modalPassword.length < 8) {
       setModalError('New password must be at least 8 characters.');
       return;
     }
 
     setModalSaving(true);
     try {
-      const url = creatingStudent
-        ? '/api/admin/users'
-        : `/api/admin/users/${encodeURIComponent(editingUser!.id)}`;
-      const method = creatingStudent ? 'POST' : 'PATCH';
-      const body = creatingStudent
-        ? {
-            name: modalName.trim(),
-            email: modalEmail.trim().toLowerCase(),
-            school: modalSchool.trim(),
-            department: modalDepartment.trim(),
-            level: modalLevel.trim(),
-            plan: modalPlan,
-            password: modalPassword,
-          }
-        : {
-            name: modalName.trim(),
-            email: modalEmail.trim().toLowerCase(),
-            school: modalSchool.trim(),
-            department: modalDepartment.trim(),
-            level: modalLevel.trim(),
-            plan: modalPlan,
-            status: modalStatus,
-            averageGrade: modalGrade,
-            ...(modalPassword ? { newPassword: modalPassword } : {}),
-          };
-
-      const resp = await fetch(url, {
-        method,
+      const resp = await fetch(`/api/admin/users/${encodeURIComponent(editingUser.id)}`, {
+        method: 'PATCH',
         headers: {
           'Content-Type': 'application/json',
           Authorization: `Bearer ${adminToken}`,
         },
-        body: JSON.stringify(body),
+        body: JSON.stringify({
+          name: modalName.trim(),
+          username: modalUsername.trim().toLowerCase(),
+          email: modalEmail.trim().toLowerCase(),
+          school: modalSchool.trim(),
+          department: modalDepartment.trim(),
+          level: modalLevel.trim(),
+          plan: modalPlan,
+          status: modalStatus,
+          averageGrade: modalGrade,
+          ...(modalPassword ? { newPassword: modalPassword } : {}),
+        }),
       });
       const data = (await resp.json().catch(() => ({}))) as { error?: string };
       if (!resp.ok) {
         throw new Error(data.error || 'Could not save student account.');
       }
       closeStudentModal();
-      showNotice(creatingStudent ? 'Student account created.' : 'Student account updated.');
+      showNotice('Student account updated.');
       await loadOverview(adminToken);
     } catch (err) {
       setModalError(err instanceof Error ? err.message : 'Save failed.');
@@ -583,12 +560,14 @@ export function AdminPage({ localNotes, onOpenNote, onBackHome }: AdminPageProps
     if (!overview || overview.users.length === 0) return;
     const headers = [
       'Name',
+      'Username',
       'Email',
       'School',
       'Department',
       'Level',
       'Plan',
       'Status',
+      'Notes',
       'Recordings',
       'Transcripts',
       'Joined',
@@ -596,12 +575,14 @@ export function AdminPage({ localNotes, onOpenNote, onBackHome }: AdminPageProps
     const rows = overview.users.map((u) =>
       [
         u.name,
+        u.username || '',
         u.email,
         u.school,
         u.department,
         u.level,
         PLAN_LABELS[u.plan] || u.plan,
         u.status,
+        u.notesCount,
         u.recordingsCount,
         u.transcriptsCount,
         new Date(u.createdAt).toISOString().slice(0, 10),
@@ -638,6 +619,7 @@ export function AdminPage({ localNotes, onOpenNote, onBackHome }: AdminPageProps
       if (!q) return true;
       return (
         u.name.toLowerCase().includes(q) ||
+        (u.username || '').toLowerCase().includes(q) ||
         u.email.toLowerCase().includes(q) ||
         u.school.toLowerCase().includes(q) ||
         u.department.toLowerCase().includes(q) ||
@@ -792,14 +774,6 @@ export function AdminPage({ localNotes, onOpenNote, onBackHome }: AdminPageProps
           <div className="flex flex-wrap items-center gap-2.5 shrink-0">
             <button
               type="button"
-              onClick={openCreateModal}
-              className="cursor-pointer px-4 py-2.5 rounded-full bg-[#E10D19] hover:bg-[#C30B16] text-white text-sm font-bold inline-flex items-center gap-1.5"
-            >
-              <UserPlus className="w-4 h-4" />
-              Add Student
-            </button>
-            <button
-              type="button"
               onClick={() => loadOverview(adminToken)}
               disabled={loadingData}
               className="cursor-pointer px-4 py-2.5 rounded-full bg-white border border-neutral-200 hover:border-[#0E0E10] text-sm font-semibold text-[#0E0E10] inline-flex items-center gap-1.5"
@@ -842,7 +816,7 @@ export function AdminPage({ localNotes, onOpenNote, onBackHome }: AdminPageProps
               <Users className="w-5 h-5" />
             </div>
             <div>
-              <p className="text-xs font-medium text-[#52525B]">Students</p>
+              <p className="text-xs font-medium text-[#52525B]">Registered Students</p>
               <p className="font-display font-extrabold text-[28px] leading-tight text-[#0E0E10] tabular-nums">
                 {stats?.totalStudents ?? 0}
               </p>
@@ -866,9 +840,9 @@ export function AdminPage({ localNotes, onOpenNote, onBackHome }: AdminPageProps
               <FileText className="w-5 h-5" />
             </div>
             <div>
-              <p className="text-xs font-medium text-[#52525B]">Transcripts</p>
+              <p className="text-xs font-medium text-[#52525B]">Notes Saved</p>
               <p className="font-display font-extrabold text-[28px] leading-tight text-[#0E0E10] tabular-nums">
-                {stats?.totalTranscripts ?? 0}
+                {stats?.totalNotes ?? 0}
               </p>
             </div>
           </div>
@@ -973,20 +947,6 @@ export function AdminPage({ localNotes, onOpenNote, onBackHome }: AdminPageProps
               >
                 Recordings ({overview?.recordings.length ?? 0})
               </button>
-              <button
-                type="button"
-                onClick={() => {
-                  setActiveTab('notes');
-                  setConfirmDeleteId(null);
-                }}
-                className={`cursor-pointer px-4 py-2 rounded-full text-sm font-bold whitespace-nowrap transition-colors ${
-                  activeTab === 'notes'
-                    ? 'bg-[#0E0E10] text-white'
-                    : 'bg-neutral-100 text-[#52525B] hover:text-[#0E0E10]'
-                }`}
-              >
-                Browser Notes ({localNotes.length})
-              </button>
             </div>
 
             {(activeTab === 'students' || activeTab === 'recordings') && (
@@ -1074,15 +1034,11 @@ export function AdminPage({ localNotes, onOpenNote, onBackHome }: AdminPageProps
                             className={`hover:bg-[#FAFAFB] ${isSuspended ? 'bg-[#FEF2F2]/40' : ''}`}
                           >
                             <td className="px-5 py-4">
-                              <div className="font-bold text-[#0E0E10]">
-                                {u.name}{' '}
-                                {u.isDemo && (
-                                  <span className="ml-1 text-[11px] font-semibold text-[#71717A]">
-                                    (Demo)
-                                  </span>
-                                )}
+                              <div className="font-bold text-[#0E0E10]">{u.name}</div>
+                              <div className="text-xs text-[#52525B]">
+                                {u.username ? `@${u.username} · ` : ''}
+                                {u.email}
                               </div>
-                              <div className="text-xs text-[#52525B]">{u.email}</div>
                             </td>
                             <td className="px-5 py-4 text-xs text-[#18181B]">
                               <div className="font-medium">{u.school || '—'}</div>
@@ -1123,13 +1079,13 @@ export function AdminPage({ localNotes, onOpenNote, onBackHome }: AdminPageProps
                             </td>
                             <td className="px-5 py-4 text-xs text-[#52525B] whitespace-nowrap">
                               <span className="tabular-nums font-semibold text-[#0E0E10]">
+                                {u.notesCount}
+                              </span>{' '}
+                              notes ·{' '}
+                              <span className="tabular-nums font-semibold text-[#0E0E10]">
                                 {u.recordingsCount}
                               </span>{' '}
-                              rec ·{' '}
-                              <span className="tabular-nums font-semibold text-[#0E0E10]">
-                                {u.transcriptsCount}
-                              </span>{' '}
-                              tr
+                              rec
                             </td>
                             <td className="px-5 py-4 text-right whitespace-nowrap">
                               {confirmDeleteId === u.id ? (
@@ -1405,46 +1361,11 @@ export function AdminPage({ localNotes, onOpenNote, onBackHome }: AdminPageProps
             </div>
           )}
 
-          {/* BROWSER NOTES TAB */}
-          {activeTab === 'notes' && (
-            <div className="divide-y divide-neutral-100">
-              {localNotes.length === 0 ? (
-                <div className="p-10 text-center text-sm text-[#52525B]">
-                  No study notes saved in this browser.
-                </div>
-              ) : (
-                localNotes.map((note) => (
-                  <div
-                    key={note.id}
-                    className="px-5 py-4 flex flex-col sm:flex-row sm:items-center justify-between gap-3 hover:bg-[#FAFAFB]"
-                  >
-                    <div>
-                      <div className="text-xs text-[#52525B]">
-                        <span className="font-bold text-[#E10D19]">{note.courseCode}</span>
-                        <span aria-hidden="true"> · </span>
-                        <span>{note.date}</span>
-                        <span aria-hidden="true"> · </span>
-                        <span className="tabular-nums">{note.durationMinutes} min</span>
-                      </div>
-                      <p className="font-bold text-[#0E0E10] text-sm mt-0.5">{note.title}</p>
-                    </div>
-                    <button
-                      type="button"
-                      onClick={() => onOpenNote(note)}
-                      className="cursor-pointer px-4 py-2 rounded-full border border-neutral-200 hover:border-[#0E0E10] text-xs font-semibold text-[#0E0E10] self-start sm:self-center"
-                    >
-                      Open Note
-                    </button>
-                  </div>
-                ))
-              )}
-            </div>
-          )}
         </div>
       </div>
 
-      {/* Create / Edit Student Modal */}
-      {(editingUser || creatingStudent) && (
+      {/* Edit Student Modal */}
+      {editingUser && (
         <div
           className="fixed inset-0 z-50 bg-black/50 backdrop-blur-[2px] flex items-center justify-center p-4"
           role="dialog"
@@ -1458,12 +1379,10 @@ export function AdminPage({ localNotes, onOpenNote, onBackHome }: AdminPageProps
             <div className="flex items-start justify-between gap-4">
               <div>
                 <h2 className="font-display font-extrabold text-[22px] text-[#0E0E10]">
-                  {creatingStudent ? 'Add New Student' : 'Edit Student Account'}
+                  Edit Student Account
                 </h2>
                 <p className="text-xs text-[#52525B] mt-0.5">
-                  {creatingStudent
-                    ? 'Manually register a student account into the platform.'
-                    : 'Update profile details, subscription plan, account status, or reset password.'}
+                  Update profile details, subscription plan, account status, or reset password.
                 </p>
               </div>
               <button
@@ -1499,15 +1418,26 @@ export function AdminPage({ localNotes, onOpenNote, onBackHome }: AdminPageProps
                   />
                 </div>
                 <div className="space-y-1">
-                  <label className="text-xs font-bold text-[#18181B]">Email</label>
+                  <label className="text-xs font-bold text-[#18181B]">Username</label>
                   <input
-                    type="email"
-                    required
-                    value={modalEmail}
-                    onChange={(e) => setModalEmail(e.target.value)}
+                    type="text"
+                    value={modalUsername}
+                    onChange={(e) => setModalUsername(e.target.value)}
+                    placeholder="e.g. daniel.okafor"
                     className="w-full px-3.5 py-2.5 rounded-xl bg-[#FAFAFB] border border-neutral-200 text-sm focus:outline-none focus:border-[#E10D19]"
                   />
                 </div>
+              </div>
+
+              <div className="space-y-1">
+                <label className="text-xs font-bold text-[#18181B]">Email</label>
+                <input
+                  type="email"
+                  required
+                  value={modalEmail}
+                  onChange={(e) => setModalEmail(e.target.value)}
+                  className="w-full px-3.5 py-2.5 rounded-xl bg-[#FAFAFB] border border-neutral-200 text-sm focus:outline-none focus:border-[#E10D19]"
+                />
               </div>
 
               <div className="grid grid-cols-1 sm:grid-cols-2 gap-3">
@@ -1561,48 +1491,43 @@ export function AdminPage({ localNotes, onOpenNote, onBackHome }: AdminPageProps
                     <option value="pro">Pro</option>
                   </select>
                 </div>
-                {!creatingStudent && (
-                  <div className="space-y-1">
-                    <label className="text-xs font-bold text-[#18181B]">Account Status</label>
-                    <select
-                      value={modalStatus}
-                      onChange={(e) => setModalStatus(e.target.value as AdminUserStatus)}
-                      className="w-full px-3 py-2.5 rounded-xl bg-[#FAFAFB] border border-neutral-200 text-sm focus:outline-none focus:border-[#E10D19]"
-                    >
-                      <option value="active">Active</option>
-                      <option value="suspended">Suspended</option>
-                    </select>
-                  </div>
-                )}
-              </div>
-
-              {!creatingStudent && (
                 <div className="space-y-1">
-                  <label className="text-xs font-bold text-[#18181B]">Average Grade</label>
+                  <label className="text-xs font-bold text-[#18181B]">Account Status</label>
                   <select
-                    value={modalGrade}
-                    onChange={(e) => setModalGrade(e.target.value)}
+                    value={modalStatus}
+                    onChange={(e) => setModalStatus(e.target.value as AdminUserStatus)}
                     className="w-full px-3 py-2.5 rounded-xl bg-[#FAFAFB] border border-neutral-200 text-sm focus:outline-none focus:border-[#E10D19]"
                   >
-                    {['A+', 'A', 'A-', 'B+', 'B', 'B-', 'C+', 'C', 'D', 'F'].map((g) => (
-                      <option key={g} value={g}>
-                        {g}
-                      </option>
-                    ))}
+                    <option value="active">Active</option>
+                    <option value="suspended">Suspended</option>
                   </select>
                 </div>
-              )}
+              </div>
+
+              <div className="space-y-1">
+                <label className="text-xs font-bold text-[#18181B]">Average Grade</label>
+                <select
+                  value={modalGrade}
+                  onChange={(e) => setModalGrade(e.target.value)}
+                  className="w-full px-3 py-2.5 rounded-xl bg-[#FAFAFB] border border-neutral-200 text-sm focus:outline-none focus:border-[#E10D19]"
+                >
+                  {['A+', 'A', 'A-', 'B+', 'B', 'B-', 'C+', 'C', 'D', 'F'].map((g) => (
+                    <option key={g} value={g}>
+                      {g}
+                    </option>
+                  ))}
+                </select>
+              </div>
 
               <div className="space-y-1">
                 <label className="text-xs font-bold text-[#18181B]">
-                  {creatingStudent ? 'Temporary Password (min 8 chars)' : 'Reset Password (leave blank to keep current)'}
+                  Reset Password (leave blank to keep current)
                 </label>
                 <input
                   type="password"
-                  required={creatingStudent}
                   value={modalPassword}
                   onChange={(e) => setModalPassword(e.target.value)}
-                  placeholder={creatingStudent ? 'Min 8 characters' : 'Optional new password'}
+                  placeholder="Optional new password (min 8 chars)"
                   autoComplete="new-password"
                   className="w-full px-3.5 py-2.5 rounded-xl bg-[#FAFAFB] border border-neutral-200 text-sm focus:outline-none focus:border-[#E10D19]"
                 />
@@ -1622,7 +1547,7 @@ export function AdminPage({ localNotes, onOpenNote, onBackHome }: AdminPageProps
                   className="cursor-pointer px-6 py-2.5 rounded-full bg-[#E10D19] hover:bg-[#C30B16] disabled:opacity-60 text-white text-sm font-bold inline-flex items-center gap-1.5"
                 >
                   {modalSaving && <Loader2 className="w-4 h-4 animate-spin" />}
-                  {creatingStudent ? 'Create Student' : 'Save Changes'}
+                  Save Changes
                 </button>
               </div>
             </form>

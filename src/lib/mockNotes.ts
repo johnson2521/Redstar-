@@ -2,6 +2,7 @@ import type { LectureNote, StudentProfile } from './redstarTypes';
 
 export const DEFAULT_STUDENT_PROFILE: StudentProfile = {
   fullName: 'Daniel Johnson',
+  username: 'daniel',
   email: 'daniel@unilag.edu.ng',
   school: 'University of Lagos',
   department: 'Computer Science',

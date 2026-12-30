@@ -12,6 +12,7 @@ export type UserStatus = 'active' | 'suspended';
 export interface UserRecord {
   id: string;
   name: string;
+  username: string;
   email: string;
   passwordHash: string;
   plan: PlanId;
@@ -28,6 +29,7 @@ export interface UserRecord {
 export interface PublicUser {
   id: string;
   name: string;
+  username: string;
   email: string;
   plan: PlanId;
   averageGrade: string;
@@ -93,11 +95,30 @@ export interface SiteBrandingRecord {
   updatedAt: string;
 }
 
+export interface RevokedSessionRecord {
+  jti: string;
+  expiresAt: number;
+}
+
+export interface StudentNoteRecord {
+  id: string;
+  userId: string;
+  courseCode: string;
+  title: string;
+  date: string;
+  durationMinutes: number;
+  payload: Record<string, unknown>;
+  createdAt: string;
+  updatedAt: string;
+}
+
 interface StoreShape {
   users: UserRecord[];
   recordings: RecordingRecord[];
   transcripts: TranscriptRecord[];
   subscriptions: SubscriptionRecord[];
+  revokedSessions?: RevokedSessionRecord[];
+  studentNotes?: StudentNoteRecord[];
   adminCredential?: AdminCredentialRecord | null;
   siteBranding?: SiteBrandingRecord | null;
 }
@@ -146,6 +167,7 @@ export function toPublicUser(user: UserRecord): PublicUser {
   return {
     id: user.id,
     name: user.name,
+    username: user.username || '',
     email: user.email,
     plan: user.plan,
     averageGrade: user.averageGrade,
@@ -168,10 +190,16 @@ let usersSchemaReady = false;
 async function ensureUsersColumns(): Promise<void> {
   if (!pgPool || usersSchemaReady) return;
   try {
+    await pgPool.query(`ALTER TABLE users ADD COLUMN IF NOT EXISTS username TEXT NOT NULL DEFAULT ''`);
     await pgPool.query(`ALTER TABLE users ADD COLUMN IF NOT EXISTS school TEXT NOT NULL DEFAULT ''`);
     await pgPool.query(`ALTER TABLE users ADD COLUMN IF NOT EXISTS department TEXT NOT NULL DEFAULT ''`);
     await pgPool.query(`ALTER TABLE users ADD COLUMN IF NOT EXISTS level TEXT NOT NULL DEFAULT ''`);
     await pgPool.query(`ALTER TABLE users ADD COLUMN IF NOT EXISTS status TEXT NOT NULL DEFAULT 'active'`);
+    await pgPool.query(
+      `CREATE UNIQUE INDEX IF NOT EXISTS idx_users_username_lower
+       ON users (LOWER(username))
+       WHERE username <> ''`,
+    );
     await pgPool.query(`
       DO $$ BEGIN
         ALTER TABLE users DROP CONSTRAINT IF EXISTS users_plan_check;
@@ -186,6 +214,28 @@ async function ensureUsersColumns(): Promise<void> {
       EXCEPTION WHEN undefined_table THEN NULL;
       END $$;
     `);
+    await pgPool.query(
+      `CREATE TABLE IF NOT EXISTS revoked_sessions (
+         jti TEXT PRIMARY KEY,
+         expires_at BIGINT NOT NULL
+       )`,
+    );
+    await pgPool.query(
+      `CREATE TABLE IF NOT EXISTS student_notes (
+         id TEXT PRIMARY KEY,
+         user_id TEXT NOT NULL REFERENCES users(id) ON DELETE CASCADE,
+         course_code TEXT NOT NULL,
+         title TEXT NOT NULL,
+         date_label TEXT NOT NULL,
+         duration_minutes INTEGER NOT NULL DEFAULT 1,
+         payload_json TEXT NOT NULL,
+         created_at TIMESTAMPTZ NOT NULL DEFAULT NOW(),
+         updated_at TIMESTAMPTZ NOT NULL DEFAULT NOW()
+       )`,
+    );
+    await pgPool.query(
+      `CREATE INDEX IF NOT EXISTS idx_student_notes_user_created ON student_notes(user_id, created_at DESC)`,
+    );
     usersSchemaReady = true;
   } catch (err) {
     console.warn('Could not auto-migrate users columns:', err);
@@ -196,6 +246,7 @@ function mapUserRow(row: Record<string, unknown>): UserRecord {
   return {
     id: String(row.id),
     name: String(row.name),
+    username: String(row.username || ''),
     email: String(row.email),
     passwordHash: String(row.password_hash),
     plan: (String(row.plan) in PLANS ? String(row.plan) : 'free') as PlanId,
@@ -213,6 +264,7 @@ function mapUserRow(row: Record<string, unknown>): UserRecord {
 function normalizeLocalUser(u: UserRecord): UserRecord {
   return {
     ...u,
+    username: u.username || '',
     school: u.school || '',
     department: u.department || '',
     level: u.level || '',
@@ -227,7 +279,7 @@ export async function findUserByEmail(email: string): Promise<UserRecord | null>
   if (pgPool) {
     await ensureUsersColumns();
     const res = await pgPool.query(
-      `SELECT id, name, email, password_hash, plan, average_grade, school, department, level, status, is_demo, created_at, updated_at
+      `SELECT id, name, username, email, password_hash, plan, average_grade, school, department, level, status, is_demo, created_at, updated_at
        FROM users WHERE LOWER(email) = $1 LIMIT 1`,
       [normalized],
     );
@@ -240,11 +292,55 @@ export async function findUserByEmail(email: string): Promise<UserRecord | null>
   return found ? normalizeLocalUser(found) : null;
 }
 
+export async function findUserByUsername(username: string): Promise<UserRecord | null> {
+  const normalized = username.trim().toLowerCase();
+  if (!normalized) return null;
+  if (pgPool) {
+    await ensureUsersColumns();
+    const res = await pgPool.query(
+      `SELECT id, name, username, email, password_hash, plan, average_grade, school, department, level, status, is_demo, created_at, updated_at
+       FROM users WHERE LOWER(username) = $1 AND username <> '' LIMIT 1`,
+      [normalized],
+    );
+    const row = res.rows[0];
+    if (!row) return null;
+    return mapUserRow(row);
+  }
+  const store = readLocalStore();
+  const found = store.users.find((u) => (u.username || '').trim().toLowerCase() === normalized);
+  return found ? normalizeLocalUser(found) : null;
+}
+
+export async function findUserByIdentifier(identifier: string): Promise<UserRecord | null> {
+  const normalized = identifier.trim().toLowerCase();
+  if (!normalized) return null;
+  if (pgPool) {
+    await ensureUsersColumns();
+    const res = await pgPool.query(
+      `SELECT id, name, username, email, password_hash, plan, average_grade, school, department, level, status, is_demo, created_at, updated_at
+       FROM users
+       WHERE LOWER(email) = $1 OR (username <> '' AND LOWER(username) = $1)
+       LIMIT 1`,
+      [normalized],
+    );
+    const row = res.rows[0];
+    if (!row) return null;
+    return mapUserRow(row);
+  }
+  const store = readLocalStore();
+  const found = store.users.find(
+    (u) =>
+      u.email.toLowerCase() === normalized ||
+      ((u.username || '').trim().length > 0 && (u.username || '').trim().toLowerCase() === normalized),
+  );
+  return found ? normalizeLocalUser(found) : null;
+}
+
 export async function findUserById(id: string): Promise<UserRecord | null> {
   if (pgPool) {
     await ensureUsersColumns();
     const res = await pgPool.query(
-      `SELECT id, name, email, password_hash, plan, average_grade, school, department, level, status, is_demo, created_at, updated_at
+      `SELECT id, name, username, email, password_hash, plan, average_grade, school, department, level, status, is_demo, created_at, updated_at
        FROM users WHERE id = $1 LIMIT 1`,
       [id],
     );
@@ -257,8 +353,52 @@ export async function findUserById(id: string): Promise<UserRecord | null> {
   return found ? normalizeLocalUser(found) : null;
 }
 
+export async function getUserAuthStatus(userId: string): Promise<'active' | 'suspended' | 'missing'> {
+  const user = await findUserById(userId);
+  if (!user) return 'missing';
+  return user.status === 'suspended' ? 'suspended' : 'active';
+}
+
+// ---------- REVOKED SESSIONS ----------
+
+export async function revokeSessionToken(jti: string, expiresAt: number): Promise<void> {
+  const now = Date.now();
+  if (pgPool) {
+    await ensureUsersColumns();
+    await pgPool.query(
+      `INSERT INTO revoked_sessions (jti, expires_at) VALUES ($1, $2) ON CONFLICT (jti) DO NOTHING`,
+      [jti, Math.max(expiresAt, now + 60_000)],
+    );
+    // Periodically clean up expired revocations
+    if (Math.random() < 0.05) {
+      await pgPool.query(`DELETE FROM revoked_sessions WHERE expires_at < $1`, [now]).catch(() => {});
+    }
+    return;
+  }
+  const store = readLocalStore();
+  const list = (store.revokedSessions || []).filter((entry) => entry.expiresAt >= now);
+  if (!list.some((entry) => entry.jti === jti)) {
+    list.push({ jti, expiresAt: Math.max(expiresAt, now + 60_000) });
+  }
+  store.revokedSessions = list;
+  writeLocalStore(store);
+}
+
+export async function isSessionTokenRevoked(jti: string): Promise<boolean> {
+  if (!jti) return true;
+  if (pgPool) {
+    await ensureUsersColumns();
+    const res = await pgPool.query(`SELECT 1 FROM revoked_sessions WHERE jti = $1 LIMIT 1`, [jti]);
+    return Boolean(res.rowCount && res.rowCount > 0);
+  }
+  const store = readLocalStore();
+  const now = Date.now();
+  return (store.revokedSessions || []).some((entry) => entry.jti === jti && entry.expiresAt >= now);
+}
+
 export async function createUser(input: {
   name: string;
+  username?: string;
   email: string;
   passwordHash: string;
   plan?: PlanId;
@@ -275,6 +415,7 @@ export async function createUser(input: {
   const user: UserRecord = {
     id,
     name: input.name.trim(),
+    username: (input.username || '').trim().toLowerCase(),
     email: input.email.trim().toLowerCase(),
     passwordHash: input.passwordHash,
     plan: planId,
@@ -291,11 +432,12 @@ export async function createUser(input: {
   if (pgPool) {
     await ensureUsersColumns();
     await pgPool.query(
-      `INSERT INTO users (id, name, email, password_hash, plan, average_grade, school, department, level, status, is_demo, created_at, updated_at)
-       VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9, $10, $11, $12, $13)`,
+      `INSERT INTO users (id, name, username, email, password_hash, plan, average_grade, school, department, level, status, is_demo, created_at, updated_at)
+       VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9, $10, $11, $12, $13, $14)`,
       [
         user.id,
         user.name,
+        user.username,
         user.email,
         user.passwordHash,
         user.plan,
@@ -336,7 +478,10 @@ export async function createUser(input: {
 export async function updateUser(
   userId: string,
   updates: Partial<
-    Pick<UserRecord, 'name' | 'email' | 'averageGrade' | 'passwordHash' | 'plan' | 'school' | 'department' | 'level' | 'status'>
+    Pick<
+      UserRecord,
+      'name' | 'username' | 'email' | 'averageGrade' | 'passwordHash' | 'plan' | 'school' | 'department' | 'level' | 'status'
+    >
   >,
 ): Promise<UserRecord | null> {
   const now = new Date().toISOString();
@@ -345,6 +490,7 @@ export async function updateUser(
     const existing = await findUserById(userId);
     if (!existing) return null;
     const nextName = updates.name !== undefined ? updates.name.trim() : existing.name;
+    const nextUsername = updates.username !== undefined ? updates.username.trim().toLowerCase() : existing.username;
     const nextEmail = updates.email !== undefined ? updates.email.trim().toLowerCase() : existing.email;
     const nextGrade = updates.averageGrade !== undefined ? updates.averageGrade.trim() : existing.averageGrade;
     const nextHash = updates.passwordHash !== undefined ? updates.passwordHash : existing.passwordHash;
@@ -361,10 +507,23 @@ export async function updateUser(
 
     await pgPool.query(
       `UPDATE users
-       SET name = $1, email = $2, average_grade = $3, password_hash = $4, plan = $5,
-           school = $6, department = $7, level = $8, status = $9, updated_at = $10
-       WHERE id = $11`,
-      [nextName, nextEmail, nextGrade, nextHash, nextPlan, nextSchool, nextDepartment, nextLevel, nextStatus, now, userId],
+       SET name = $1, username = $2, email = $3, average_grade = $4, password_hash = $5, plan = $6,
+           school = $7, department = $8, level = $9, status = $10, updated_at = $11
+       WHERE id = $12`,
+      [
+        nextName,
+        nextUsername,
+        nextEmail,
+        nextGrade,
+        nextHash,
+        nextPlan,
+        nextSchool,
+        nextDepartment,
+        nextLevel,
+        nextStatus,
+        now,
+        userId,
+      ],
     );
 
     if (updates.plan !== undefined) {
@@ -381,6 +540,7 @@ export async function updateUser(
     return {
       ...existing,
       name: nextName,
+      username: nextUsername,
       email: nextEmail,
       averageGrade: nextGrade,
       passwordHash: nextHash,
@@ -400,6 +560,7 @@ export async function updateUser(
   const updated: UserRecord = {
     ...existing,
     name: updates.name !== undefined ? updates.name.trim() : existing.name,
+    username: updates.username !== undefined ? updates.username.trim().toLowerCase() : existing.username,
     email: updates.email !== undefined ? updates.email.trim().toLowerCase() : existing.email,
     averageGrade: updates.averageGrade !== undefined ? updates.averageGrade.trim() : existing.averageGrade,
     passwordHash: updates.passwordHash !== undefined ? updates.passwordHash : existing.passwordHash,
@@ -445,6 +606,190 @@ export async function updateUser(
 
   writeLocalStore(store);
   return updated;
+}
+
+// ---------- PER-STUDENT STRUCTURED NOTES ----------
+
+function mapStudentNoteRow(row: Record<string, unknown>): StudentNoteRecord {
+  let payload: Record<string, unknown> = {};
+  try {
+    const parsed = JSON.parse(String(row.payload_json || '{}'));
+    if (parsed && typeof parsed === 'object') payload = parsed as Record<string, unknown>;
+  } catch {
+    payload = {};
+  }
+  return {
+    id: String(row.id),
+    userId: String(row.user_id),
+    courseCode: String(row.course_code || 'GST 101'),
+    title: String(row.title || 'Untitled Note'),
+    date: String(row.date_label || ''),
+    durationMinutes: Number(row.duration_minutes || 1),
+    payload,
+    createdAt: new Date(String(row.created_at)).toISOString(),
+    updatedAt: new Date(String(row.updated_at)).toISOString(),
+  };
+}
+
+export async function listNotesByUser(userId: string): Promise<StudentNoteRecord[]> {
+  if (pgPool) {
+    await ensureUsersColumns();
+    const res = await pgPool.query(
+      `SELECT id, user_id, course_code, title, date_label, duration_minutes, payload_json, created_at, updated_at
+       FROM student_notes
+       WHERE user_id = $1
+       ORDER BY created_at DESC`,
+      [userId],
+    );
+    return res.rows.map((row) => mapStudentNoteRow(row));
+  }
+  const store = readLocalStore();
+  return (store.studentNotes || [])
+    .filter((n) => n.userId === userId)
+    .sort((a, b) => new Date(b.createdAt).getTime() - new Date(a.createdAt).getTime());
+}
+
+export async function findNoteById(id: string, userId: string): Promise<StudentNoteRecord | null> {
+  if (pgPool) {
+    await ensureUsersColumns();
+    const res = await pgPool.query(
+      `SELECT id, user_id, course_code, title, date_label, duration_minutes, payload_json, created_at, updated_at
+       FROM student_notes
+       WHERE id = $1 AND user_id = $2
+       LIMIT 1`,
+      [id, userId],
+    );
+    return res.rows[0] ? mapStudentNoteRow(res.rows[0]) : null;
+  }
+  const store = readLocalStore();
+  return (store.studentNotes || []).find((n) => n.id === id && n.userId === userId) ?? null;
+}
+
+export async function createStudentNote(
+  userId: string,
+  input: {
+    courseCode: string;
+    title: string;
+    date: string;
+    durationMinutes: number;
+    payload: Record<string, unknown>;
+  },
+): Promise<StudentNoteRecord> {
+  const id = crypto.randomUUID();
+  const now = new Date().toISOString();
+  const record: StudentNoteRecord = {
+    id,
+    userId,
+    courseCode: input.courseCode.trim().toUpperCase().slice(0, 24) || 'GST 101',
+    title: input.title.trim().slice(0, 160) || 'Untitled Note',
+    date: input.date.trim().slice(0, 60) || new Date().toLocaleDateString('en-US', { month: 'short', day: 'numeric', year: 'numeric' }),
+    durationMinutes: Math.max(1, Math.min(600, Math.round(input.durationMinutes || 1))),
+    payload: input.payload,
+    createdAt: now,
+    updatedAt: now,
+  };
+
+  if (pgPool) {
+    await ensureUsersColumns();
+    await pgPool.query(
+      `INSERT INTO student_notes (id, user_id, course_code, title, date_label, duration_minutes, payload_json, created_at, updated_at)
+       VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9)`,
+      [
+        record.id,
+        record.userId,
+        record.courseCode,
+        record.title,
+        record.date,
+        record.durationMinutes,
+        JSON.stringify(record.payload),
+        now,
+        now,
+      ],
+    );
+    return record;
+  }
+
+  const store = readLocalStore();
+  const notes = store.studentNotes || [];
+  notes.unshift(record);
+  store.studentNotes = notes;
+  writeLocalStore(store);
+  return record;
+}
+
+export async function updateStudentNote(
+  id: string,
+  userId: string,
+  updates: Partial<{
+    courseCode: string;
+    title: string;
+    date: string;
+    durationMinutes: number;
+    payload: Record<string, unknown>;
+  }>,
+): Promise<StudentNoteRecord | null> {
+  const existing = await findNoteById(id, userId);
+  if (!existing) return null;
+  const now = new Date().toISOString();
+  const updated: StudentNoteRecord = {
+    ...existing,
+    courseCode:
+      updates.courseCode !== undefined
+        ? updates.courseCode.trim().toUpperCase().slice(0, 24) || existing.courseCode
+        : existing.courseCode,
+    title: updates.title !== undefined ? updates.title.trim().slice(0, 160) || existing.title : existing.title,
+    date: updates.date !== undefined ? updates.date.trim().slice(0, 60) || existing.date : existing.date,
+    durationMinutes:
+      updates.durationMinutes !== undefined
+        ? Math.max(1, Math.min(600, Math.round(updates.durationMinutes || existing.durationMinutes)))
+        : existing.durationMinutes,
+    payload: updates.payload !== undefined ? updates.payload : existing.payload,
+    updatedAt: now,
+  };
+
+  if (pgPool) {
+    await ensureUsersColumns();
+    await pgPool.query(
+      `UPDATE student_notes
+       SET course_code = $1, title = $2, date_label = $3, duration_minutes = $4, payload_json = $5, updated_at = $6
+       WHERE id = $7 AND user_id = $8`,
+      [
+        updated.courseCode,
+        updated.title,
+        updated.date,
+        updated.durationMinutes,
+        JSON.stringify(updated.payload),
+        now,
+        id,
+        userId,
+      ],
+    );
+    return updated;
+  }
+
+  const store = readLocalStore();
+  const notes = store.studentNotes || [];
+  const idx = notes.findIndex((n) => n.id === id && n.userId === userId);
+  if (idx === -1) return null;
+  notes[idx] = updated;
+  store.studentNotes = notes;
+  writeLocalStore(store);
+  return updated;
+}
+
+export async function deleteStudentNote(id: string, userId: string): Promise<boolean> {
+  if (pgPool) {
+    await ensureUsersColumns();
+    const res = await pgPool.query(`DELETE FROM student_notes WHERE id = $1 AND user_id = $2`, [id, userId]);
+    return Boolean(res.rowCount && res.rowCount > 0);
+  }
+  const store = readLocalStore();
+  const notes = store.studentNotes || [];
+  const next = notes.filter((n) => !(n.id === id && n.userId === userId));
+  if (next.length === notes.length) return false;
+  store.studentNotes = next;
+  writeLocalStore(store);
+  return true;
 }
 
 // ---------- RECORDINGS ----------
@@ -1094,6 +1439,7 @@ export async function claimAdminCredentialAtomic(
 export interface AdminUserRow {
   id: string;
   name: string;
+  username: string;
   email: string;
   plan: PlanId;
   averageGrade: string;
@@ -1104,6 +1450,7 @@ export interface AdminUserRow {
   isDemo: boolean;
   recordingsCount: number;
   transcriptsCount: number;
+  notesCount: number;
   createdAt: string;
 }
 
@@ -1111,19 +1458,23 @@ export async function listAllUsersForAdmin(): Promise<AdminUserRow[]> {
   if (pgPool) {
     await ensureUsersColumns();
     const res = await pgPool.query(
-      `SELECT u.id, u.name, u.email, u.plan, u.average_grade, u.school, u.department, u.level, u.status,
+      `SELECT u.id, u.name, u.username, u.email, u.plan, u.average_grade, u.school, u.department, u.level, u.status,
               u.is_demo, u.created_at,
               COUNT(DISTINCT r.id)::int AS recordings_count,
-              COUNT(DISTINCT t.id)::int AS transcripts_count
+              COUNT(DISTINCT t.id)::int AS transcripts_count,
+              COUNT(DISTINCT n.id)::int AS notes_count
        FROM users u
        LEFT JOIN recordings r ON r.user_id = u.id
        LEFT JOIN transcripts t ON t.user_id = u.id
+       LEFT JOIN student_notes n ON n.user_id = u.id
+       WHERE u.is_demo = FALSE
        GROUP BY u.id
        ORDER BY u.created_at DESC`,
     );
     return res.rows.map((row) => ({
       id: String(row.id),
       name: String(row.name),
+      username: String(row.username || ''),
       email: String(row.email),
       plan: (String(row.plan) in PLANS ? String(row.plan) : 'free') as PlanId,
       averageGrade: String(row.average_grade || 'A+'),
@@ -1134,6 +1485,7 @@ export async function listAllUsersForAdmin(): Promise<AdminUserRow[]> {
       isDemo: Boolean(row.is_demo),
       recordingsCount: Number(row.recordings_count || 0),
       transcriptsCount: Number(row.transcripts_count || 0),
+      notesCount: Number(row.notes_count || 0),
       createdAt: new Date(String(row.created_at)).toISOString(),
     }));
   }
@@ -1141,19 +1493,25 @@ export async function listAllUsersForAdmin(): Promise<AdminUserRow[]> {
   const store = readLocalStore();
   const recCounts = new Map<string, number>();
   const trCounts = new Map<string, number>();
+  const noteCounts = new Map<string, number>();
   for (const r of store.recordings) {
     recCounts.set(r.userId, (recCounts.get(r.userId) || 0) + 1);
   }
   for (const t of store.transcripts) {
     trCounts.set(t.userId, (trCounts.get(t.userId) || 0) + 1);
   }
+  for (const n of store.studentNotes || []) {
+    noteCounts.set(n.userId, (noteCounts.get(n.userId) || 0) + 1);
+  }
   return [...store.users]
+    .filter((u) => !u.isDemo)
     .sort((a, b) => new Date(b.createdAt).getTime() - new Date(a.createdAt).getTime())
     .map((u) => {
       const nu = normalizeLocalUser(u);
       return {
         id: nu.id,
         name: nu.name,
+        username: nu.username,
         email: nu.email,
         plan: nu.plan,
         averageGrade: nu.averageGrade,
@@ -1164,6 +1522,7 @@ export async function listAllUsersForAdmin(): Promise<AdminUserRow[]> {
         isDemo: nu.isDemo,
         recordingsCount: recCounts.get(nu.id) || 0,
         transcriptsCount: trCounts.get(nu.id) || 0,
+        notesCount: noteCounts.get(nu.id) || 0,
         createdAt: nu.createdAt,
       };
     });
@@ -1194,6 +1553,7 @@ export async function deleteUserByAdmin(userId: string): Promise<boolean> {
   store.recordings = store.recordings.filter((r) => r.userId !== userId);
   store.transcripts = store.transcripts.filter((t) => t.userId !== userId);
   store.subscriptions = store.subscriptions.filter((s) => s.userId !== userId);
+  store.studentNotes = (store.studentNotes || []).filter((n) => n.userId !== userId);
   writeLocalStore(store);
   for (const r of userRecs) {
     if (r.fileName && !r.fileName.startsWith('sample-')) {
@@ -1304,6 +1664,7 @@ export async function getAdminOverviewStats() {
   let suspendedStudents = 0;
   let totalRecordings = 0;
   let totalTranscripts = 0;
+  let totalNotes = 0;
   for (const u of users) {
     if (u.plan === 'student') planBreakdown.student += 1;
     else if (u.plan === 'payg') planBreakdown.payg += 1;
@@ -1315,15 +1676,31 @@ export async function getAdminOverviewStats() {
 
     totalRecordings += u.recordingsCount;
     totalTranscripts += u.transcriptsCount;
+    totalNotes += u.notesCount;
   }
 
   let totalDurationSeconds = 0;
+  let totalNoteMinutes = 0;
   if (pgPool) {
-    const res = await pgPool.query(`SELECT COALESCE(SUM(duration_seconds), 0)::int AS total_sec FROM recordings`);
-    totalDurationSeconds = Number(res.rows[0]?.total_sec || 0);
+    await ensureUsersColumns();
+    const [recRes, noteRes] = await Promise.all([
+      pgPool.query(`SELECT COALESCE(SUM(duration_seconds), 0)::int AS total_sec FROM recordings`),
+      pgPool.query(
+        `SELECT COALESCE(SUM(n.duration_minutes), 0)::int AS total_min
+         FROM student_notes n
+         JOIN users u ON u.id = n.user_id
+         WHERE u.is_demo = FALSE`,
+      ),
+    ]);
+    totalDurationSeconds = Number(recRes.rows[0]?.total_sec || 0);
+    totalNoteMinutes = Number(noteRes.rows[0]?.total_min || 0);
   } else {
     const store = readLocalStore();
+    const realIds = new Set(users.map((u) => u.id));
     totalDurationSeconds = store.recordings.reduce((sum, r) => sum + (r.durationSeconds || 0), 0);
+    totalNoteMinutes = (store.studentNotes || [])
+      .filter((n) => realIds.has(n.userId))
+      .reduce((sum, n) => sum + (n.durationMinutes || 0), 0);
   }
 
   return {
@@ -1332,7 +1709,8 @@ export async function getAdminOverviewStats() {
     suspendedStudents,
     totalRecordings,
     totalTranscripts,
-    totalMinutesRecorded: Math.round(totalDurationSeconds / 60),
+    totalNotes,
+    totalMinutesRecorded: Math.round(totalDurationSeconds / 60) + totalNoteMinutes,
     planBreakdown,
     storageMode: getStorageMode(),
     transcriptionConfigured: Boolean(

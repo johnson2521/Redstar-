@@ -1,6 +1,7 @@
 import { Router } from 'express';
 import { readAudioBuffer, saveBase64Audio, resolveSafeAudioPath } from './audio.ts';
 import {
+  configureAuthChecks,
   hashPassword,
   requireAdmin,
   requireAuth,
@@ -14,28 +15,37 @@ import { PLANS, type PlanId } from './config.ts';
 import {
   claimAdminCredentialAtomic,
   createRecording,
+  createStudentNote,
   createUser,
   deleteRecording,
   deleteRecordingByAdmin,
+  deleteStudentNote,
   deleteUserByAdmin,
+  findNoteById,
   findRecordingById,
   findTranscriptById,
   findTranscriptByRecording,
   findUserByEmail,
   findUserById,
+  findUserByIdentifier,
+  findUserByUsername,
   getAdminOverviewStats,
-  getOrCreateDemoUser,
   getSiteBranding,
   getStorageMode,
   getStoredAdminCredential,
+  getUserAuthStatus,
+  isSessionTokenRevoked,
   listAllRecordingsForAdmin,
   listAllUsersForAdmin,
+  listNotesByUser,
   listRecordingsByUser,
   listTranscriptsByUser,
+  revokeSessionToken,
   seedSampleLecturesForUser,
   toPublicUser,
   updateRecording,
   updateSiteBranding,
+  updateStudentNote,
   updateTranscriptContent,
   updateUser,
   upsertTranscript,
@@ -51,8 +61,58 @@ import {
 
 export const apiRouter = Router();
 
+configureAuthChecks({
+  isTokenRevoked: isSessionTokenRevoked,
+  getUserStatus: getUserAuthStatus,
+});
+
 function isValidEmail(email: string): boolean {
   return /^[^\s@]+@[^\s@]+\.[^\s@]+$/.test(email.trim());
+}
+
+function isValidUsername(username: string): boolean {
+  const trimmed = username.trim();
+  return trimmed.length >= 3 && trimmed.length <= 30 && /^[a-zA-Z0-9._-]+$/.test(trimmed);
+}
+
+function sanitizeNotePayload(body: Record<string, unknown>) {
+  const toStringArray = (val: unknown, maxItems = 40, maxLen = 800): string[] => {
+    if (!Array.isArray(val)) return [];
+    return val
+      .filter((item): item is string => typeof item === 'string')
+      .map((s) => s.trim().slice(0, maxLen))
+      .filter(Boolean)
+      .slice(0, maxItems);
+  };
+
+  const sections = Array.isArray(body.sections)
+    ? body.sections
+        .filter((s): s is Record<string, unknown> => Boolean(s && typeof s === 'object'))
+        .slice(0, 20)
+        .map((s) => ({
+          heading: typeof s.heading === 'string' ? s.heading.trim().slice(0, 160) : 'Section',
+          bullets: toStringArray(s.bullets, 30, 800),
+        }))
+    : [];
+
+  const definitions = Array.isArray(body.definitions)
+    ? body.definitions
+        .filter((d): d is Record<string, unknown> => Boolean(d && typeof d === 'object'))
+        .slice(0, 30)
+        .map((d) => ({
+          term: typeof d.term === 'string' ? d.term.trim().slice(0, 120) : '',
+          meaning: typeof d.meaning === 'string' ? d.meaning.trim().slice(0, 800) : '',
+        }))
+        .filter((d) => d.term || d.meaning)
+    : [];
+
+  return {
+    rawTranscript: typeof body.rawTranscript === 'string' ? body.rawTranscript.slice(0, 80_000) : '',
+    sections,
+    definitions,
+    summary: typeof body.summary === 'string' ? body.summary.trim().slice(0, 3000) : '',
+    examQuestions: toStringArray(body.examQuestions, 20, 600),
+  };
 }
 
 // Health check for Render Web Service
@@ -225,9 +285,29 @@ apiRouter.get('/public/logo', async (_req, res) => {
 
 // -------- AUTH --------
 
+const authRateBuckets = new Map<string, { count: number; resetAt: number }>();
+function checkStudentAuthRateLimit(ip: string, maxRequests = 30, windowMs = 15 * 60_000): boolean {
+  const now = Date.now();
+  const bucket = authRateBuckets.get(ip);
+  if (!bucket || now > bucket.resetAt) {
+    authRateBuckets.set(ip, { count: 1, resetAt: now + windowMs });
+    return true;
+  }
+  if (bucket.count >= maxRequests) return false;
+  bucket.count += 1;
+  return true;
+}
+
 apiRouter.post('/auth/register', async (req, res) => {
+  const clientIp = req.ip || req.socket.remoteAddress || 'unknown';
+  if (!checkStudentAuthRateLimit(clientIp, 30, 15 * 60_000)) {
+    res.status(429).json({ error: 'Too many registration attempts. Please wait and try again.' });
+    return;
+  }
+
   try {
     const name = typeof req.body?.name === 'string' ? req.body.name.trim() : '';
+    const username = typeof req.body?.username === 'string' ? req.body.username.trim().toLowerCase() : '';
     const email = typeof req.body?.email === 'string' ? req.body.email.trim().toLowerCase() : '';
     const password = typeof req.body?.password === 'string' ? req.body.password : '';
     const school = typeof req.body?.school === 'string' ? req.body.school.trim().slice(0, 120) : '';
@@ -240,6 +320,12 @@ apiRouter.post('/auth/register', async (req, res) => {
       res.status(400).json({ error: 'Please enter your full name.' });
       return;
     }
+    if (!isValidUsername(username)) {
+      res.status(400).json({
+        error: 'Username must be 3–30 characters using letters, numbers, dots, underscores, or hyphens.',
+      });
+      return;
+    }
     if (!isValidEmail(email)) {
       res.status(400).json({ error: 'Please enter a valid email address.' });
       return;
@@ -249,43 +335,70 @@ apiRouter.post('/auth/register', async (req, res) => {
       return;
     }
 
-    const existing = await findUserByEmail(email);
-    if (existing) {
+    const [existingEmail, existingUsername] = await Promise.all([
+      findUserByEmail(email),
+      findUserByUsername(username),
+    ]);
+    if (existingEmail) {
       res.status(409).json({ error: 'An account with this email already exists.' });
+      return;
+    }
+    if (existingUsername) {
+      res.status(409).json({ error: 'That username is already taken. Please choose another.' });
       return;
     }
 
     const user = await createUser({
       name,
+      username,
       email,
       passwordHash: hashPassword(password),
       plan,
       school,
       department,
       level,
+      isDemo: false,
     });
 
     const token = signToken(user.id, user.email);
     res.status(201).json({ token, user: toPublicUser(user) });
   } catch (err) {
+    const code = (err as { code?: string })?.code;
+    if (code === '23505') {
+      res.status(409).json({ error: 'An account with this email or username already exists.' });
+      return;
+    }
     console.error('Register error:', err);
     res.status(500).json({ error: 'Unable to create account right now.' });
   }
 });
 
 apiRouter.post('/auth/login', async (req, res) => {
+  const clientIp = req.ip || req.socket.remoteAddress || 'unknown';
+  if (!checkStudentAuthRateLimit(clientIp, 40, 15 * 60_000)) {
+    res.status(429).json({ error: 'Too many sign-in attempts. Please wait and try again.' });
+    return;
+  }
+
   try {
-    const email = typeof req.body?.email === 'string' ? req.body.email.trim().toLowerCase() : '';
+    const identifier =
+      typeof req.body?.identifier === 'string'
+        ? req.body.identifier.trim().toLowerCase()
+        : typeof req.body?.email === 'string'
+          ? req.body.email.trim().toLowerCase()
+          : typeof req.body?.username === 'string'
+            ? req.body.username.trim().toLowerCase()
+            : '';
     const password = typeof req.body?.password === 'string' ? req.body.password : '';
 
-    if (!isValidEmail(email) || !password) {
-      res.status(400).json({ error: 'Email and password are required.' });
+    if (!identifier || !password) {
+      res.status(400).json({ error: 'Please enter your email or username and password.' });
       return;
     }
 
-    const user = await findUserByEmail(email);
-    if (!user || !verifyPassword(password, user.passwordHash)) {
-      res.status(401).json({ error: 'Invalid email or password.' });
+    const user = await findUserByIdentifier(identifier);
+    if (!user || user.isDemo || !verifyPassword(password, user.passwordHash)) {
+      res.status(401).json({ error: 'Invalid email/username or password.' });
       return;
     }
     if (user.status === 'suspended') {
@@ -301,15 +414,20 @@ apiRouter.post('/auth/login', async (req, res) => {
   }
 });
 
-apiRouter.post('/auth/demo', async (_req, res) => {
+apiRouter.post('/auth/logout', requireAuth, async (req: AuthRequest, res) => {
   try {
-    const user = await getOrCreateDemoUser();
-    const token = signToken(user.id, user.email);
-    res.json({ token, user: toPublicUser(user) });
+    if (req.tokenJti && req.tokenExp) {
+      await revokeSessionToken(req.tokenJti, req.tokenExp);
+    }
+    res.json({ ok: true });
   } catch (err) {
-    console.error('Demo login error:', err);
-    res.status(500).json({ error: 'Unable to start demo workspace.' });
+    console.error('Logout error:', err);
+    res.status(500).json({ error: 'Unable to log out cleanly right now.' });
   }
+});
+
+apiRouter.post('/auth/demo', (_req, res) => {
+  res.status(403).json({ error: 'Demo login is disabled. Please register a student account.' });
 });
 
 apiRouter.get('/auth/me', requireAuth, async (req: AuthRequest, res) => {
@@ -327,6 +445,134 @@ apiRouter.get('/auth/me', requireAuth, async (req: AuthRequest, res) => {
   } catch (err) {
     console.error('Me error:', err);
     res.status(500).json({ error: 'Unable to load profile.' });
+  }
+});
+
+// -------- PER-STUDENT STRUCTURED NOTES --------
+
+apiRouter.get('/notes', requireAuth, async (req: AuthRequest, res) => {
+  try {
+    const notes = await listNotesByUser(req.userId!);
+    res.json({
+      notes: notes.map((n) => ({
+        id: n.id,
+        courseCode: n.courseCode,
+        title: n.title,
+        date: n.date,
+        durationMinutes: n.durationMinutes,
+        ...n.payload,
+        createdAt: n.createdAt,
+        updatedAt: n.updatedAt,
+      })),
+    });
+  } catch (err) {
+    console.error('List notes error:', err);
+    res.status(500).json({ error: 'Unable to load your notes right now.' });
+  }
+});
+
+apiRouter.post('/notes', requireAuth, async (req: AuthRequest, res) => {
+  try {
+    const body = (req.body && typeof req.body === 'object' ? req.body : {}) as Record<string, unknown>;
+    const courseCode = typeof body.courseCode === 'string' ? body.courseCode.trim().toUpperCase().slice(0, 24) : 'GST 101';
+    const title = typeof body.title === 'string' ? body.title.trim().slice(0, 160) : 'Untitled Lecture';
+    const date =
+      typeof body.date === 'string' && body.date.trim()
+        ? body.date.trim().slice(0, 60)
+        : new Date().toLocaleDateString('en-US', { month: 'short', day: 'numeric', year: 'numeric' });
+    const durationMinutes = Number(body.durationMinutes || 1);
+    const payload = sanitizeNotePayload(body);
+
+    const created = await createStudentNote(req.userId!, {
+      courseCode: courseCode || 'GST 101',
+      title: title || 'Untitled Lecture',
+      date,
+      durationMinutes: Number.isFinite(durationMinutes) ? durationMinutes : 1,
+      payload,
+    });
+
+    res.status(201).json({
+      note: {
+        id: created.id,
+        courseCode: created.courseCode,
+        title: created.title,
+        date: created.date,
+        durationMinutes: created.durationMinutes,
+        ...created.payload,
+        createdAt: created.createdAt,
+        updatedAt: created.updatedAt,
+      },
+    });
+  } catch (err) {
+    console.error('Create note error:', err);
+    res.status(500).json({ error: 'Unable to save this note right now.' });
+  }
+});
+
+apiRouter.patch('/notes/:id', requireAuth, async (req: AuthRequest, res) => {
+  try {
+    const noteId = req.params.id!;
+    const existing = await findNoteById(noteId, req.userId!);
+    if (!existing) {
+      res.status(404).json({ error: 'Note not found.' });
+      return;
+    }
+
+    const body = (req.body && typeof req.body === 'object' ? req.body : {}) as Record<string, unknown>;
+    const updates: Parameters<typeof updateStudentNote>[2] = {};
+    if (typeof body.courseCode === 'string') {
+      updates.courseCode = body.courseCode.trim().toUpperCase().slice(0, 24) || existing.courseCode;
+    }
+    if (typeof body.title === 'string') {
+      updates.title = body.title.trim().slice(0, 160) || existing.title;
+    }
+    if (typeof body.date === 'string') {
+      updates.date = body.date.trim().slice(0, 60) || existing.date;
+    }
+    if (body.durationMinutes !== undefined && Number.isFinite(Number(body.durationMinutes))) {
+      updates.durationMinutes = Number(body.durationMinutes);
+    }
+    const mergedSource = {
+      ...existing.payload,
+      ...body,
+    };
+    updates.payload = sanitizeNotePayload(mergedSource);
+
+    const updated = await updateStudentNote(noteId, req.userId!, updates);
+    if (!updated) {
+      res.status(404).json({ error: 'Note not found.' });
+      return;
+    }
+
+    res.json({
+      note: {
+        id: updated.id,
+        courseCode: updated.courseCode,
+        title: updated.title,
+        date: updated.date,
+        durationMinutes: updated.durationMinutes,
+        ...updated.payload,
+        createdAt: updated.createdAt,
+        updatedAt: updated.updatedAt,
+      },
+    });
+  } catch (err) {
+    console.error('Update note error:', err);
+    res.status(500).json({ error: 'Unable to update note right now.' });
+  }
+});
+
+apiRouter.delete('/notes/:id', requireAuth, async (req: AuthRequest, res) => {
+  try {
+    const ok = await deleteStudentNote(req.params.id!, req.userId!);
+    if (!ok) {
+      res.status(404).json({ error: 'Note not found.' });
+      return;
+    }
+    res.json({ ok: true });
+  } catch (err) {
+    console.error('Delete note error:', err);
+    res.status(500).json({ error: 'Unable to delete note right now.' });
   }
 });
 
@@ -879,6 +1125,18 @@ apiRouter.post('/admin/login', async (req, res) => {
   }
 });
 
+apiRouter.post('/admin/logout', requireAdmin, async (req: AuthRequest, res) => {
+  try {
+    if (req.tokenJti && req.tokenExp) {
+      await revokeSessionToken(req.tokenJti, req.tokenExp);
+    }
+    res.json({ ok: true });
+  } catch (err) {
+    console.error('Admin logout error:', err);
+    res.status(500).json({ error: 'Unable to sign out right now.' });
+  }
+});
+
 apiRouter.get('/admin/overview', requireAdmin, async (req: AuthRequest, res) => {
   try {
     const [stats, users, recordings, branding] = await Promise.all([
@@ -902,54 +1160,9 @@ apiRouter.get('/admin/overview', requireAdmin, async (req: AuthRequest, res) => 
   }
 });
 
-// Admin manually creates a student account
-apiRouter.post('/admin/users', requireAdmin, async (req: AuthRequest, res) => {
-  try {
-    const name = typeof req.body?.name === 'string' ? req.body.name.trim() : '';
-    const email = typeof req.body?.email === 'string' ? req.body.email.trim().toLowerCase() : '';
-    const password = typeof req.body?.password === 'string' ? req.body.password : '';
-    const school = typeof req.body?.school === 'string' ? req.body.school.trim().slice(0, 120) : '';
-    const department = typeof req.body?.department === 'string' ? req.body.department.trim().slice(0, 120) : '';
-    const level = typeof req.body?.level === 'string' ? req.body.level.trim().slice(0, 40) : '';
-    const rawPlan = typeof req.body?.plan === 'string' ? req.body.plan.trim().toLowerCase() : 'free';
-    const plan: PlanId = rawPlan in PLANS ? (rawPlan as PlanId) : 'free';
-
-    if (name.length < 2) {
-      res.status(400).json({ error: 'Student full name is required.' });
-      return;
-    }
-    if (!isValidEmail(email)) {
-      res.status(400).json({ error: 'Please enter a valid email address.' });
-      return;
-    }
-    if (password.length < 8) {
-      res.status(400).json({ error: 'Temporary password must be at least 8 characters.' });
-      return;
-    }
-
-    const existing = await findUserByEmail(email);
-    if (existing) {
-      res.status(409).json({ error: 'A student account with that email already exists.' });
-      return;
-    }
-
-    const created = await createUser({
-      name,
-      email,
-      passwordHash: hashPassword(password),
-      plan,
-      school,
-      department,
-      level,
-    });
-    res.status(201).json({ user: toPublicUser(created) });
-  } catch (err) {
-    console.error('Admin create user error:', err);
-    res.status(500).json({ error: 'Unable to create student account.' });
-  }
-});
-
-// Admin edits student details, plan, status (active/suspended), or resets password
+// Admin edits student details, plan, status (active/suspended), or resets password.
+// Note: Creating normal student accounts via the admin panel is intentionally disabled —
+// every student registers independently through the public Sign Up interface.
 apiRouter.patch('/admin/users/:id', requireAdmin, async (req: AuthRequest, res) => {
   try {
     const userId = req.params.id!;
@@ -968,6 +1181,26 @@ apiRouter.patch('/admin/users/:id', requireAdmin, async (req: AuthRequest, res) 
         return;
       }
       updates.name = name;
+    }
+
+    if (typeof req.body?.username === 'string') {
+      const username = req.body.username.trim().toLowerCase();
+      if (username.length > 0 && !isValidUsername(username)) {
+        res.status(400).json({
+          error: 'Username must be 3–30 characters using letters, numbers, dots, underscores, or hyphens.',
+        });
+        return;
+      }
+      if (username !== (existing.username || '').toLowerCase()) {
+        if (username.length > 0) {
+          const dup = await findUserByUsername(username);
+          if (dup && dup.id !== existing.id) {
+            res.status(409).json({ error: 'That username is already assigned to another student.' });
+            return;
+          }
+        }
+        updates.username = username;
+      }
     }
 
     if (typeof req.body?.email === 'string') {
